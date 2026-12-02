@@ -1,0 +1,15 @@
+# The virtual gamepad's sticks through the deadzone: at rest the game sees 0, pushed it sees the push.
+#   python tools/run_game.py <build> --plan tools/input/plans/stick_probe.txt --fast-title \
+#       --expect "probe rest: pad 1 raw 0,0,0,0 shaped 0,0,0,0" --expect "probe right: pad 1 raw 20000,0,0,0 shaped [1-9]"
+title Stick probe
+world 2
+step rest Both sticks at rest
+pad 0 0 0 0
+wait 10
+probe rest
+step right The left stick pushed right
+pad 20000 0 0 0
+wait 10
+probe right
+pad 0 0 0 0
+close

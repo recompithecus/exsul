@@ -10,7 +10,10 @@
 // SavageWindRecomp's runtime/ui/menu.mm (https://github.com/Revivedx/SavageWindRecomp @
 // 575ad88e02f9a89a9a885d90039d48af33c982f4, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors,
 // Copyright (c) 2026 Peiikai); the pages are rows of option_rows.cpp.
+#include <algorithm>
 #include <atomic>
+#include <ctype.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,27 +23,48 @@
 #include "imgui_internal.h"   // SetFocusID, NavCursorVisible
 #include "backends/imgui_impl_vulkan.h"
 #include "ui/binds_page.h"
+extern "C" {
+#include "input_glyphs.h"
+}
 #include "ui/option_rows.h"
+#include "ui/mods_page.h"
 
 extern "C" {
 #include "cfg.h"
+#include "cheats.h"
+#include "mods.h"
+#include "mod_settings.h"
+#include "mod_menu.h"
 #include "input.h"
 #include "input_map.h"
+#include "input_wsys.h"
 #include "perfmon.h"
 #include "platform/platform.h"
+#include "romfs_mods.h"
 #include "swkbd.h"
 #include "sysinfo.h"
+#include "test_hooks.h"
+#include "bug_report.h"
 #include "ui/menu.h"
 #include "ui_text.h"
+#include "shader_prepare.h"
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
 void res_sizes(unsigned out[2], unsigned scene[2]);
 double frame_step_limit_hz(void);
+const char *vk_dlss_mode(void);   // vk_dlss.c: "DLAA", "Quality", ... as DLSS last ran; NULL while off
+int vk_dlss_wanted(void);
+int rt_day_length_state(void);
 extern const int rt_game_version;
 extern const char rt_game_name[];   // the game version shown, "2.0.0" (tools/build_game.py)
 extern const char rt_port_version[];
+int rt_grass_available(void);
+int rt_objlod_available(void);
+int rt_objlod_status(float *now_m, float *max_m, float *busy_ms, float *budget_ms);
+int rt_crowd_available(void);
+int rt_effects_available(void);   // vk_exec_draw.c: the Effects rows apply on this build
 }
 
 // Roboto Medium (Apache-2.0, ui/fonts/LICENSE-Roboto.txt) with Latin and Cyrillic glyphs.
@@ -54,6 +78,9 @@ static const unsigned char roboto_ttf[] = {
 // ---- open state, any thread
 static std::atomic<int> g_open;     // the menu is open
 static std::atomic<int> g_reset;    // opened or closed since the last laid-out frame: drop stale input
+// The Quit Game prompt (menu_quit_prompt) is up in place of the menu: 1 it opened the menu state and closes it with No,
+// 2 it came up over the open menu and No returns there. Closing the menu ends it.
+static std::atomic<int> g_quit;
 
 // g_open, the input block and the log line change together under open_lock, so they cannot disagree when the window thread
 // (F1, Esc), the polling thread (combo) and the present path (Continue, B) race.
@@ -65,6 +92,8 @@ static int change_open(int want) {
     int open = want < 0 ? !g_open.load() : want;
     if (g_open.load() != open) {
         g_open.store(open);
+        if(!open)mod_ui_interaction(0);
+        if (!open) g_quit.store(0);
         g_reset.store(1);
         input_menu(open);
         rt_log("menu: %s", open ? "open" : "closed");
@@ -79,8 +108,19 @@ static int g_failed_flag();
 static std::atomic<int> g_text;   // a text entry is up (menu_text_begin): it takes the input and the overlay
 extern "C" int menu_is_open(void) { return g_open.load(std::memory_order_relaxed); }
 extern "C" int menu_text_active(void) { return g_text.load(std::memory_order_relaxed); }
+// XCX_FAKE_PAD: a test run takes no keyboard (the window layers leave the menu's keys alone, the events are dropped)
+extern "C" int menu_keys_off(void) { return TEST_HOOKS_ON() && input_fake_pad_on(); }
 extern "C" void menu_toggle(void) {   // not over a text entry: the game is waiting for its answer
     if (!g_failed_flag() && !menu_text_active()) change_open(-1);
+}
+
+// L+R+ZL+ZR held (input_quit_gate): the prompt blocks the game's input like the menu. Not over a text entry.
+extern "C" void menu_quit_prompt(void) {
+    if (g_failed_flag() || menu_text_active() || g_quit.load()) return;
+    g_quit.store(g_open.load() ? 2 : 1);
+    g_reset.store(1);   // the held combination does not press anything in the prompt
+    change_open(1);
+    rt_log("menu: quit prompt");
 }
 
 // ---- events from the window adapter, queued while the menu is open; the present path hands them to ImGui
@@ -299,6 +339,8 @@ static int fonts_up(float scale) {
 }
 
 extern "C" void menu_vk_release(void) {
+    mod_menu_invalidate();
+    mod_ui_interaction(0);
     if (g_ctx_ok) vk_down();
 }
 
@@ -309,7 +351,40 @@ extern "C" void menu_vk_release(void) {
 // XCX_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (XCX_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. xcx.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
-enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_MENU, TAB_ADVANCED, TAB_COUNT };
+// XCX_BUG_REPORT_TEST=<frame>[:save]: at that presented frame, what "Make a bug report" does (with the save for :save,
+// whatever the opt-in row says), without opening the folder; the Advanced tab then scrolls to the button, so an
+// XCX_MENU_TEST page shot after it shows the zip's path.
+// XCX_MENU_TEST_CAL=<plan file> (a test hook, test_hooks.h; docs/testing.md has every line): a test plan, one action
+// per line, all in one boot. It starts at presented frame 600 (XCX_MENU_TEST_CAL_AT changes it); after its last line
+// the test's XCX_INI is written (without one, no settings file is: cfg_hold_saves) and the game quits, unless the plan
+// says "stay". The user's input does not reach the menu while a
+// plan runs, unless it presses buttons itself (button, padpress, click: then the fake pad drives the menu). Lines:
+//   step <name> <what it checks>   a new step: logged ("menu: test step <i>/<n> <name>: <what>"), the menu opens on
+//                                  Controls (not after "nomenu"), and the step shows at the top left (plan_draw)
+//   count <first> <total>          number the steps from <first> out of <total> (one suite over several boots)
+//   title <text>, show <KEY>...    the box's title, and settings whose live values it lists
+//   boxscale <percent>, runpct <n> the box's size; "<n>% of the run done" in it
+//   nomenu, stay                   steps leave the menu as it is; the game keeps running after the last line
+//   set <key>=<value>              cfg_set (XCX_ optional); the value "-" resets the key (cfg_reset)
+//   pad <lx> <ly> <rx> <ry>        the fake pad's raw sticks from now on (XCX_FAKE_PAD, input_fake_pad_set)
+//   wobble <axis 0..3> <amp>       that axis alternates by +-amp every 3 frames (input_fake_pad_wobble)
+//   unplug, plug                   the fake pad goes away / comes back (input_fake_pad_plug)
+//   cal [nowait], calwait          the Calibrate button's action; the plan waits for it and the settings write,
+//                                  or with nowait goes on at once (calwait waits later)
+//   clear                          what the Clear stick calibration button does
+//   world <seconds>                wait until that long after a save started loading (the title seen first)
+//   scriptdone <seconds>           wait until XCX_INPUT_SCRIPT has no untimed press left, then that long
+//   wait <frames>, close           wait that many presented frames; close the menu
+//   probe <label>                  log the pad's raw and shaped sticks ("menu: test probe <label>: ...")
+//   shot <label>                   this frame to XCX_MENU_TEST_DIR as menu-shot-<step>-<name>-<label>.png
+//   hideui on|off                  skip the game's UI draws and the step box, for clean pictures
+//   tab <name>|off                 open the menu on that tab (kTabIds), or close it
+//   focus <XCX_KEY>                the cursor on that row; a row the open tab lacks is looked for on the next tabs
+//   button <NAME>[+<NAME2>] [n]    Switch button(s) held n frames on the fake pad (default 6)
+//   padpress <label>[ @n]          the cursor steered to the item shown as <label> with the fake pad's D-pad, then A
+//   click <XCX_KEY> left|right     a pretend mouse click on that row's arrow, where it was drawn (needs XCX_MENU_GEOM=1)
+// Any other line goes to a hook another file added (test_plan_op).
+enum { TAB_DISPLAY, TAB_GRAPHICS, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_ADVANCED, TAB_MODS, TAB_CHEATS, TAB_COUNT };
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
@@ -320,7 +395,15 @@ static struct {
     int page;             // the tab being shot; -1 none
     TestSet sets[TEST_SETS];
     int n_sets, next_set; // XCX_MENU_TEST_SET, in frame order
-} g_test = {0, 0, 0, 0, -1, {}, 0, 0};
+    uint64_t report_at;   // XCX_BUG_REPORT_TEST frame; 0 none or done
+    bool report_save;
+    int cal_running;      // a calibration the test plan started has not ended
+    int cal_shot;         // 1: this frame goes to menu-cal-<step>-<name>-<n>.png
+} g_test = {0, 0, 0, 0, -1, {}, 0, 0, 0, false, 0, 0};
+// the test plan (below, with the menu's state it drives)
+static void plan_parse(void);
+static bool plan_running(void);
+static bool plan_in_step(void);
 
 static void test_parse(void) {
     g_test.parsed = 1;
@@ -330,6 +413,12 @@ static void test_parse(void) {
         g_test.at = at > 0 ? (uint64_t)at : 0;
         g_test.per_page = per > 0 ? (uint64_t)per : TEST_PAGE_FRAMES;
     }
+    if (const char *e = cfg_get("XCX_BUG_REPORT_TEST")) {
+        long long at = atoll(e);
+        g_test.report_at = at > 0 ? (uint64_t)at : 0;
+        g_test.report_save = strstr(e, ":save") != nullptr;
+    }
+    if (TEST_HOOKS_ON()) plan_parse();
     const char *s = cfg_get("XCX_MENU_TEST_SET");
     while (s && *s) {   // groups "<frame>:<key>=<value>,..." separated by ';'
         char *end;
@@ -366,7 +455,7 @@ static void test_apply_sets(uint64_t frame) {
     }
 }
 
-// ---- the lists the Screen and Game tabs build
+// ---- the lists the Display, Graphics and Game tabs build
 enum { MAX_GPUS = 8 };
 static char g_gpu_names[MAX_GPUS][VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 static int g_gpu_n = -1;   // -1: not listed yet
@@ -471,17 +560,24 @@ static void row_gpu(void) {
         vals[i + 1] = idx[i];
         names[i + 1] = g_gpu_names[i];
     }
+    if (TEST_HOOKS_ON()) {   // XCX_TEST_GPU_NAME shows as the first card's name (a long value in the column)
+        // Read through the settings, not the environment, so a plan's set lines can change it; only once the hooks
+        // are on, which only the environment can do (test_key_set), so an xcx.ini line alone does nothing.
+        const char *gpu = cfg_get("XCX_TEST_GPU_NAME");
+        if (gpu && *gpu && strcmp(gpu, "0") && g_gpu_n > 0) names[1] = gpu;
+    }
     opt_choice_list("XCX_GPU_INDEX", UI_MENU_GPU, vals, names, g_gpu_n + 1, UI_MENU_GPU_DESC);
 }
 
 // The game language: one entry per language XCX ships (a Switch code that names it), each under its own name. The
-// Switch's Portuguese is not among them.
+// Switch's Portuguese is not among them, nor Russian: the game stops before the title in it (ov_system.c playable).
+// Chinese takes the codes zh-Hans and zh-Hant, which the game knows; it stops the same way with zh-CN and zh-TW.
 static void row_game_lang(void) {
     static const struct { const char *code; UiTextId name; } langs[] = {
         {"en-US", UI_MENU_LANGNAME_EN}, {"ja", UI_MENU_LANGNAME_JA}, {"fr", UI_MENU_LANGNAME_FR},
         {"de", UI_MENU_LANGNAME_DE}, {"it", UI_MENU_LANGNAME_IT}, {"es", UI_MENU_LANGNAME_ES},
-        {"nl", UI_MENU_LANGNAME_NL}, {"ru", UI_MENU_LANGNAME_RU},
-        {"zh-CN", UI_MENU_LANGNAME_ZH_HANS}, {"zh-TW", UI_MENU_LANGNAME_ZH_HANT}, {"ko", UI_MENU_LANGNAME_KO},
+        {"nl", UI_MENU_LANGNAME_NL},
+        {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS}, {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT}, {"ko", UI_MENU_LANGNAME_KO},
     };
     enum { N = sizeof langs / sizeof *langs + 1 };
     const char *vals[N], *names[N];
@@ -537,24 +633,26 @@ static const char *present_note(void) {
     return note;
 }
 
-// ---- the tabs
-static void tab_screen(float scale) {
-    opt_begin("##screen", scale);
-    opt_toggle("XCX_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
+// ---- the tabs. Each holds one kind of setting, so a new one has an obvious place: Display how the picture reaches the
+// monitor, Graphics what the game draws, Game how it plays, Sound what it sounds like.
+
+// Display: how the picture reaches the monitor (window, game resolution, presentation, frame rate, the card that draws
+// it), then its fit and brightness, HDR, and the performance overlay. What the game draws is on the Graphics tab.
+static void tab_display(float scale) {
+    opt_begin("##display", scale);
+    static const UiTextId mode[] = {UI_MENU_MODE_WINDOW, UI_MENU_MODE_BORDERLESS, UI_MENU_MODE_FULLSCREEN};
+    opt_choice("XCX_FULLSCREEN", UI_MENU_FULLSCREEN, mode, 3, UI_MENU_FULLSCREEN_DESC);
     row_window_size();
+    row_output_res();
     static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("XCX_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());
+    row_fps_limit();   // under Presentation: VSync and the limit decide the frame rate together
+    static const UiTextId cut[] = {UI_MENU_CUTSCENE_30, UI_MENU_CUTSCENE_MIXED, UI_MENU_CUTSCENE_LIMIT};
+    opt_choice("XCX_CUTSCENE_30", UI_MENU_CUTSCENE_FPS, cut, 3, UI_MENU_CUTSCENE_FPS_DESC);
     row_gpu();
-    static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
-    opt_choice("XCX_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
-    opt_group(UI_MENU_GRAPHICS);
-    row_output_res();
-    row_render_scale();
-    static const UiTextId up[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR, UI_MENU_UPSCALER_DLSS};
-    opt_choice("XCX_UPSCALER", UI_MENU_UPSCALER, up, 3, UI_MENU_UPSCALER_DESC);
+    opt_group(UI_MENU_PICTURE_GROUP);
     static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
     opt_choice("XCX_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
-    opt_slider("XCX_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
     opt_slider("XCX_BRIGHTNESS", UI_MENU_BRIGHTNESS, 40, 120, UI_MENU_BRIGHTNESS_DESC, 5, "%.0f %%");
     opt_group(UI_MENU_HDR_GROUP);
     opt_toggle("XCX_HDR", UI_MENU_HDR, UI_MENU_HDR_DESC);
@@ -562,38 +660,453 @@ static void tab_screen(float scale) {
     opt_slider("XCX_HDR_GAME_NITS", UI_MENU_HDR_GAME, 80, 500, UI_MENU_HDR_GAME_DESC, 5, "%.0f");
     opt_slider("XCX_HDR_UI_NITS", UI_MENU_HDR_UI, 80, 500, UI_MENU_HDR_UI_DESC, 5, "%.0f");
     opt_slider("XCX_HDR_HUE", UI_MENU_HDR_HUE, 0, 100, UI_MENU_HDR_HUE_DESC, 5, "%.0f %%");
+    opt_group(UI_MENU_OVERLAY_GROUP);
+    static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
+    opt_choice("XCX_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
     opt_end();
 }
 
-static void tab_game(float scale) {
-    opt_begin("##game", scale);
-    row_fps_limit();
-    static const UiTextId cut[] = {UI_MENU_CUTSCENE_30, UI_MENU_CUTSCENE_MIXED, UI_MENU_CUTSCENE_LIMIT};
-    opt_choice("XCX_CUTSCENE_30", UI_MENU_CUTSCENE_FPS, cut, 3, UI_MENU_CUTSCENE_FPS_DESC);
-    row_game_lang();
+// Object detail range (objlod.c): metres added to every map object's LOD distance. The game's own distances run from
+// under 5 m to about 50 m, so the steps are fine at the low end and coarse above.
+static void row_object_lod() {
+    static const char *const steps[] = {"0", "10", "20", "30", "50", "75", "100", "150", "200", "300", "500", "750", "1000"};
+    enum { N = sizeof steps / sizeof *steps };
+    // a value set by hand in xcx.ini between two steps (objlod.c applies any 0..1000) joins the list in its place while
+    // it is set, so the row shows it and left / right step to the steps on either side of it
+    static char own[16], text[N + 1][24];
+    static const char *values[N + 1], *names[N + 1];
+    const char *now = cfg_value("XCX_OBJECT_LOD_RANGE");
+    char *end = NULL;
+    double v = now && *now ? strtod(now, &end) : 0;
+    bool between = end && !*end && v > 0 && v < 1000;
+    for (int i = 0; between && i < N; i++)
+        if (!strcmp(steps[i], now)) between = false;
+    int n = 0;
+    for (int i = 0; i < N; i++) {
+        if (between && atof(steps[i]) > v) {
+            snprintf(own, sizeof own, "%s", now);
+            values[n++] = own;
+            between = false;
+        }
+        values[n++] = steps[i];
+    }
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(values[i], "0")) names[i] = menu_text(UI_MENU_OBJECT_LOD_ORIGINAL);
+        else {
+            snprintf(text[i], sizeof text[i], menu_text(UI_MENU_OBJECT_LOD_STEP), values[i]);
+            names[i] = text[i];
+        }
+    }
+    opt_choice_list("XCX_OBJECT_LOD_RANGE", UI_MENU_OBJECT_LOD, values, names, n, UI_MENU_OBJECT_LOD_DESC);
+    // Adjust range to frame rate (objlod.c): Auto or Fixed, a sub-row of the range shown only above Original; under
+    // Auto the value shows the range in effect. Not on a build where the range itself is greyed out (rt_objlod_available):
+    // a sub-row only means something under its parent.
+    if (rt_objlod_available() && cfg_double("XCX_OBJECT_LOD_RANGE") > 0) {
+        static const UiTextId mode[] = {UI_MENU_OBJECT_LOD_AUTO, UI_MENU_OBJECT_LOD_FIXED};
+        float now = 0, max = 0, busy = 0, budget = 0;
+        static char note[32];
+        const char *shown = NULL;
+        if (rt_objlod_status(&now, &max, &busy, &budget) && now >= 0) {
+            snprintf(note, sizeof note, menu_text(UI_MENU_OBJECT_LOD_NOW), now);
+            shown = note;
+        }
+        opt_indent_next();
+        opt_choice("XCX_OBJECT_LOD_MODE", UI_MENU_OBJECT_LOD_MODE, mode, 2, UI_MENU_OBJECT_LOD_MODE_DESC, shown);
+    }
+}
+
+// Crowd distance (crowd.c): a multiplier on the crowd people's spawn and fade-out distances.
+static void row_crowd() {
+    static const char *const values[] = {"1", "1.5", "2", "3", "4"};
+    enum { N = sizeof values / sizeof *values };
+    static char text[N][24];
+    static const char *names[N];
+    names[0] = menu_text(UI_MENU_CROWD_ORIGINAL);
+    for (int i = 1; i < N; i++) {
+        snprintf(text[i], sizeof text[i], menu_text(UI_MENU_CROWD_STEP), values[i]);
+        names[i] = text[i];
+    }
+    opt_choice_list("XCX_CROWD_DISTANCE", UI_MENU_CROWD, values, names, N, UI_MENU_CROWD_DESC);
+}
+
+// Day length (day_length.c): real minutes a game day lasts, from the shortest day to the longest, Original (the game's
+// 24) in the middle so the player steps from it either way, and Stopped at the end. Each shows the clock's speed. A
+// value set by hand in xcx.ini between two steps (day_length.c takes any 1..1440) joins the list in its place while it
+// is set, so the row shows it with its speed and left / right step to the steps on either side of it.
+static void day_length_name(char *out, size_t n, double len) {
+    double x = 24.0 / len;
+    char sp[16], mins[16];
+    if (fabs(x * 100 - floor(x * 100 + 0.5)) < 1e-9) snprintf(sp, sizeof sp, "%g", x);   // 24, 0.5, 0.25
+    else snprintf(sp, sizeof sp, "%.2f", x);
+    snprintf(mins, sizeof mins, "%g", len);
+    snprintf(out, n, menu_text(UI_MENU_DAY_STEP), mins, sp);
+}
+
+// The Day and night rows (Day length, Dawn and dusk, Night darkness) are greyed out with a note off the game build the
+// clock's addresses are from, or when the clock didn't read as one this session (day_length.c rt_day_length_state).
+static void day_night_disable_if_off(void) {
+    int state = rt_day_length_state();
+    if (state != 1) opt_disable_next(state ? UI_MENU_DAY_NO_CLOCK : UI_MENU_NEEDS_GAME_200);
+}
+
+static void row_day_length(void) {
+    static const double steps[] = {1, 2, 3, 6, 12, 24, 48, 96, 144, 0};   // 0 = Stopped, last
+    enum { N = sizeof steps / sizeof *steps };
+    static char vals[N + 1][16], text[N + 1][48];
+    const char *values[N + 1], *names[N + 1];
+    const char *now = cfg_value("XCX_DAY_LENGTH");
+    char *end = NULL;
+    double v = now && *now ? strtod(now, &end) : 24;
+    bool own = end && !*end && v >= 1 && v <= 1440;   // a number the steps don't have (checked below)
+    for (int i = 0; own && i < N; i++)
+        if (steps[i] == v) own = false;
+    int n = 0, cur = -1;
+    for (int i = 0; i < N; i++) {
+        if (own && (steps[i] == 0 || steps[i] > v)) {   // the own value, in its place
+            snprintf(vals[n], sizeof vals[n], "%s", now);
+            day_length_name(text[n], sizeof text[n], v);
+            values[n] = vals[n], names[n] = text[n], cur = n++;
+            own = false;
+        }
+        snprintf(vals[n], sizeof vals[n], "%g", steps[i]);
+        if (steps[i] == 24) snprintf(text[n], sizeof text[n], "%s", menu_text(UI_MENU_DAY_ORIGINAL));
+        else if (steps[i] == 0) snprintf(text[n], sizeof text[n], "%s", menu_text(UI_MENU_DAY_STOPPED));
+        else day_length_name(text[n], sizeof text[n], steps[i]);
+        if (end && !*end && steps[i] == v) cur = n;   // "24.0" is Original
+        values[n] = vals[n], names[n] = text[n], n++;
+    }
+    day_night_disable_if_off();
+    opt_choice_list("XCX_DAY_LENGTH", UI_MENU_DAY_LENGTH, values, names, n, UI_MENU_DAY_LENGTH_DESC, cur);
+}
+
+// Dawn and dusk and Night darkness (dawn_dusk.c), under Day length; like it, greyed out with its note off the game
+// build the addresses are from or when the clock didn't read as one (dawn_dusk.c then gives everything back).
+static void row_dawn_dusk(void) {
+    static const char *const dd_values[] = {"original", "smoothed", "extended"};
+    const char *dd_names[] = {menu_text(UI_MENU_DAY_ORIGINAL), menu_text(UI_MENU_DAWN_DUSK_SMOOTHED),
+                              menu_text(UI_MENU_DAWN_DUSK_EXTENDED)};
+    day_night_disable_if_off();
+    opt_choice_list("XCX_DAWN_DUSK", UI_MENU_DAWN_DUSK, dd_values, dd_names, 3, UI_MENU_DAWN_DUSK_DESC);
+    static const char *const dn_values[] = {"original", "darker", "darkest"};
+    const char *dn_names[] = {menu_text(UI_MENU_DAY_ORIGINAL), menu_text(UI_MENU_DARK_NIGHTS_DARKER),
+                              menu_text(UI_MENU_DARK_NIGHTS_DARKEST)};
+    day_night_disable_if_off();
+    opt_choice_list("XCX_DARK_NIGHTS", UI_MENU_DARK_NIGHTS, dn_values, dn_names, 3, UI_MENU_DARK_NIGHTS_DESC);
+}
+
+// Depth of field during play (vk_bokeh.c): off, then from the faintest step to the strongest.
+static void row_bokeh() {
+    static const char *values[] = {"off", "horizon", "vista", "portrait"};
+    const char *names[] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_BOKEH_HORIZON), menu_text(UI_MENU_BOKEH_VISTA),
+                           menu_text(UI_MENU_BOKEH_PORTRAIT)};
+    opt_choice_list("XCX_BOKEH", UI_MENU_BOKEH, values, names, 4, UI_MENU_BOKEH_DESC);
+    const char *bv = cfg_value("XCX_BOKEH");   // Sky and Clouds: Sharp or Soft, sub-rows shown while it is on
+    if (!strcmp(bv, "horizon") || !strcmp(bv, "vista") || !strcmp(bv, "portrait")) {   // as vk_bokeh.c reads it
+        static const UiTextId sky[] = {UI_MENU_BOKEH_SKY_SHARP, UI_MENU_BOKEH_SKY_SOFT};
+        opt_indent_next();
+        opt_choice("XCX_BOKEH_SKY", UI_MENU_BOKEH_SKY, sky, 2, UI_MENU_BOKEH_SKY_DESC);
+        static const UiTextId clouds[] = {UI_MENU_BOKEH_CLOUDS_SHARP, UI_MENU_BOKEH_CLOUDS_SOFT};
+        opt_indent_next();
+        opt_choice("XCX_BOKEH_CLOUDS", UI_MENU_BOKEH_CLOUDS, clouds, 2, UI_MENU_BOKEH_CLOUDS_DESC);
+    }
+}
+
+// Graphics: what the game draws and how sharp it is: the console mode the game draws for (docked or handheld), the 3D
+// scene's size and upscaling, texture filtering, and how far the world's detail reaches.
+static void tab_graphics(float scale) {
+    opt_begin("##graphics", scale);
+    opt_group(UI_MENU_QUALITY_GROUP);
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
     opt_choice("XCX_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
+    row_render_scale();
+    static const UiTextId up[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR, UI_MENU_UPSCALER_DLSS};
+    opt_choice("XCX_UPSCALER", UI_MENU_UPSCALER, up, 3, UI_MENU_UPSCALER_DESC);
+    opt_slider("XCX_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
+    static const UiTextId aniso[] = {UI_MENU_ANISO_GAME, UI_MENU_ANISO_2X, UI_MENU_ANISO_4X, UI_MENU_ANISO_8X,
+                                     UI_MENU_ANISO_16X};
+    opt_choice("XCX_ANISO", UI_MENU_ANISO, aniso, 5, UI_MENU_ANISO_DESC);
+    int grass_ok = rt_grass_available(), crowd_ok = rt_crowd_available(), objlod_ok = rt_objlod_available();   // the 2.0.0 update's (grass.c, crowd.c, objlod.c)
+    // A setting that can't apply on this game build stays in the menu, greyed out with its note, like the Game tab's
+    // Day and night rows: the player sees it exists and why it is off; Object detail range's Auto/Fixed sub-row only
+    // shows under it (row_object_lod). Each row's own file decides: grass.c and crowd.c by their patch set, objlod.c by the
+    // game version and the code at its sites (one that differs on 2.0.0 shows the same note).
+    opt_group(UI_MENU_WORLD_GROUP);
+    static const UiTextId grass[] = {UI_MENU_GRASS_ORIGINAL, UI_MENU_GRASS_15, UI_MENU_GRASS_2, UI_MENU_GRASS_3};
+    if (!grass_ok) opt_disable_next(UI_MENU_NEEDS_GAME_200);
+    opt_choice("XCX_GRASS_DISTANCE", UI_MENU_GRASS, grass, 4, UI_MENU_GRASS_DESC);
+    if (!objlod_ok) opt_disable_next(UI_MENU_NEEDS_GAME_200);
+    row_object_lod();
+    if (!crowd_ok) opt_disable_next(UI_MENU_NEEDS_GAME_200);
+    row_crowd();
+    opt_group(UI_MENU_EFFECTS_GROUP);   // the 2.0.0 update's effects (vk_exec_draw.c), in alphabetical order (English)
+    int fx_ok = rt_effects_available();   // the depth of field checks the same in code (vk_bokeh.c read_setting)
+    static const UiTextId ao[] = {UI_MENU_AO_ORIGINAL, UI_MENU_AO_LIGHT, UI_MENU_AO_MEDIUM, UI_MENU_AO_STRONG};
+    if (!fx_ok) opt_disable_next(UI_MENU_NEEDS_GAME_200);
+    opt_choice("XCX_AO", UI_MENU_AO, ao, 4, UI_MENU_AO_DESC);
+    static const UiTextId bloom[] = {UI_MENU_OFF, UI_MENU_BLOOM_SOFT, UI_MENU_BLOOM_ORIGINAL, UI_MENU_BLOOM_STRONG,
+                                     UI_MENU_BLOOM_INTENSE};   // by amount, as cfg.c lists them
+    if (!fx_ok) opt_disable_next(UI_MENU_NEEDS_GAME_200);
+    opt_choice("XCX_BLOOM", UI_MENU_BLOOM, bloom, 5, UI_MENU_BLOOM_DESC);
+    static const UiTextId rain[] = {UI_MENU_OFF, UI_MENU_ON};   // a list like its neighbors (arrows), cfg.c's 0|1
+    if (!fx_ok) opt_disable_next(UI_MENU_NEEDS_GAME_200);
+    opt_choice("XCX_RAIN_DROPLETS", UI_MENU_RAIN_DROPLETS, rain, 2, UI_MENU_RAIN_DROPLETS_DESC);
+    if (!fx_ok) opt_disable_next(UI_MENU_NEEDS_GAME_200);   // like its neighbours: only 2.0.0 was checked
+    row_bokeh();
     opt_end();
 }
 
+// Game: Cheats, the text languages (the game's and this menu's; the voices are on the Sound tab), and the in-game
+// clock's Day and night rows.
+static void tab_game(float scale) {
+    opt_begin("##game", scale);
+    opt_toggle("XCX_CHEATS", UI_MENU_CHEATS, UI_MENU_CHEATS_DESC);
+    opt_group(UI_MENU_LANG_GROUP);
+    row_game_lang();
+    static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU};
+    opt_choice("XCX_MENU_LANG", UI_MENU_MENU_LANG, langs, 3, UI_MENU_MENU_LANG_DESC);
+    opt_group(UI_MENU_DAY_NIGHT_GROUP);   // the in-game clock and its light: Day length, Dawn and dusk, Night darkness
+    row_day_length();
+    row_dawn_dusk();
+    opt_end();
+}
+
+// Sound: the volume and the voices' language.
 static void tab_sound(float scale) {
     opt_begin("##sound", scale);
     opt_slider("XCX_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
+    static const UiTextId voice[] = {UI_MENU_GAME_LANG_AUTO, UI_MENU_VOICE_JA, UI_MENU_VOICE_EN};
+    opt_choice("XCX_VOICE_LANG", UI_MENU_VOICE_LANG, voice, 3, UI_MENU_VOICE_LANG_DESC);
     opt_end();
 }
 
-// "in use: Xbox" under the layout when it is Automatic and a gamepad is connected; NULL otherwise.
+// ---- Controls: the stick rows. Calibration waits CAL_WAIT_NS (the press that started it lets go), then samples both
+// sticks' raw axes for CAL_RUN_NS; the mean of each stick becomes its XCX_STICK_CENTER_*. A spread over CAL_SPREAD on
+// any axis means a stick was touched, and nothing is saved.
+enum { CAL_IDLE, CAL_WAIT, CAL_RUN };
+static const uint64_t CAL_WAIT_NS = 400000000ull, CAL_RUN_NS = 1000000000ull, CAL_NOTE_NS = 3000000000ull;
+static const int CAL_SPREAD = 4000;
+static struct {
+    int state;
+    uint64_t start, note_until;
+    int64_t sum[4];
+    int lo[4], hi[4], n;
+    UiTextId note;
+} g_cal;
+
+static void cal_finish(UiTextId note) {
+    g_cal.state = CAL_IDLE;
+    g_cal.note = note;
+    g_cal.note_until = plat_now_ns() + CAL_NOTE_NS;
+    if (TEST_HOOKS_ON() && g_test.cal_running) {   // the test plan's calibration ended
+        g_test.cal_running = 0;
+        g_test.cal_shot = 1;
+        rt_log("menu: test hook: calibration ended: %s", note == UI_MENU_STICK_CALIBRATED ? "calibrated"
+                                                         : note == UI_MENU_STICK_MOVED    ? "moved"
+                                                         : note == UI_MENU_STICK_NO_PAD   ? "no pad"
+                                                                                          : "other");
+    }
+}
+
+// One step per laid-out frame while calibrating; returns the value the button shows.
+static const char *cal_tick(void) {
+    uint64_t now = plat_now_ns();
+    if (g_cal.state == CAL_IDLE)
+        return g_cal.note_until && now < g_cal.note_until ? menu_text(g_cal.note) : "";
+    int16_t raw[4];
+    int32_t shaped[4];
+    if (!input_pad_sticks(raw, shaped)) {
+        cal_finish(UI_MENU_STICK_NO_PAD);
+        return menu_text(g_cal.note);
+    }
+    if (g_cal.state == CAL_WAIT) {
+        if (now - g_cal.start < CAL_WAIT_NS) return menu_text(UI_MENU_STICK_CALIBRATING);
+        g_cal.state = CAL_RUN;
+        g_cal.start = now;
+        g_cal.n = 0;
+        for (int i = 0; i < 4; i++) g_cal.sum[i] = 0, g_cal.lo[i] = 32767, g_cal.hi[i] = -32768;
+    }
+    for (int i = 0; i < 4; i++) {
+        g_cal.sum[i] += raw[i];
+        if (raw[i] < g_cal.lo[i]) g_cal.lo[i] = raw[i];
+        if (raw[i] > g_cal.hi[i]) g_cal.hi[i] = raw[i];
+    }
+    g_cal.n++;
+    if (now - g_cal.start < CAL_RUN_NS) return menu_text(UI_MENU_STICK_CALIBRATING);
+    for (int i = 0; i < 4; i++)
+        if (g_cal.hi[i] - g_cal.lo[i] > CAL_SPREAD) {
+            cal_finish(UI_MENU_STICK_MOVED);
+            return menu_text(g_cal.note);
+        }
+    // A center inside the default deadzone (2500 of 32767) changes nothing a player can feel, so it is not saved, and an
+    // earlier center of that stick is cleared; a stick whose deadzone is set lower keeps any offset larger than its own
+    // deadzone. Inside means what the shape tests: each axis for Per axis, the distance from the center for Round (a
+    // stick resting at 2400,2400 is past a round 2500 deadzone and needs its center). A center is saved at most
+    // INPUT_STICK_CENTER_MAX off on each axis, the most input_stick_center_parse (input_map.c) applies, so xcx.ini holds
+    // what is applied.
+    bool round = !strcmp(cfg_value("XCX_STICK_DEADZONE_SHAPE"), "round");
+    static const char *const keys[2] = {"XCX_STICK_CENTER_L", "XCX_STICK_CENTER_R"};
+    static const char *const reset_keys[2] = {"STICK_CENTER_L", "STICK_CENTER_R"};   // cfg_reset takes them without XCX_
+    static const char *const dead_keys[2] = {"XCX_STICK_DEADZONE_L", "XCX_STICK_DEADZONE_R"};
+    for (int st = 0; st < 2; st++) {
+        int cx = (int)lrint((double)g_cal.sum[st * 2] / g_cal.n), cy = (int)lrint((double)g_cal.sum[st * 2 + 1] / g_cal.n);
+        double dead = cfg_double(dead_keys[st]) / 100 * 32767;
+        double keep = dead < 2500 ? (dead < 0 ? 0 : dead) : 2500;
+        bool outside = round ? hypot((double)cx, (double)cy) > keep : abs(cx) > keep || abs(cy) > keep;
+        if (outside) {
+            const int m = INPUT_STICK_CENTER_MAX;
+            cx = cx < -m ? -m : cx > m ? m : cx;
+            cy = cy < -m ? -m : cy > m ? m : cy;
+            char v[32];
+            snprintf(v, sizeof v, "%d,%d", cx, cy);
+            cfg_set(keys[st], v);
+        } else if (cfg_is_set(keys[st])) {
+            cfg_reset(&reset_keys[st], 1);
+        }
+    }
+    opt_save_soon();
+    rt_log("menu: stick centers calibrated over %d samples: left %s, right %s", g_cal.n,
+           cfg_is_set(keys[0]) ? cfg_value(keys[0]) : "none (inside the deadzone)",
+           cfg_is_set(keys[1]) ? cfg_value(keys[1]) : "none (inside the deadzone)");
+    cal_finish(UI_MENU_STICK_CALIBRATED);
+    return menu_text(g_cal.note);
+}
+
+// Both sticks as the controller reports them and as the game sees them, side by side; nothing without a gamepad.
+static void stick_view(float scale) {
+    int16_t raw[4];
+    int32_t shaped[4];
+    if (!input_pad_sticks(raw, shaped)) return;
+    float r = 52 * scale, gap = 40 * scale, pad = 8 * scale;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    static const char *const dead_keys[2] = {"XCX_STICK_DEADZONE_L", "XCX_STICK_DEADZONE_R"};
+    static const char *const center_keys[2] = {"XCX_STICK_CENTER_L", "XCX_STICK_CENTER_R"};
+    bool round = !strcmp(cfg_value("XCX_STICK_DEADZONE_SHAPE"), "round");
+    const ImU32 ring = IM_COL32(90, 220, 245, 110), grey = IM_COL32(170, 175, 185, 255), cyan = IM_COL32(90, 220, 245, 255),
+                warn = IM_COL32(242, 168, 102, 255);
+    for (int st = 0; st < 2; st++) {
+        ImVec2 c(p.x + pad + r + st * (2 * r + gap), p.y + pad + r);
+        float k = r / 32767.0f;
+        int32_t cx, cy;
+        input_stick_center_parse(cfg_get(center_keys[st]), &cx, &cy);
+        double dead = cfg_double(dead_keys[st]) / 100;
+        float full = 32767.0f - (float)(abs(cx) > abs(cy) ? abs(cx) : abs(cy));
+        ImVec2 cc(c.x + cx * k, c.y + cy * k);
+        dl->AddCircle(c, r, ring, 48, 1.5f * scale);
+        if (round) {
+            dl->AddCircleFilled(cc, (float)(dead * full * k), IM_COL32(90, 220, 245, 28), 48);
+            dl->AddCircle(cc, (float)(dead * full * k), ring, 48, 1.0f * scale);
+        } else {   // per axis: center while both axes are under it (input_map.c stick_axis)
+            float hx = (float)(dead * (32767 - abs(cx)) * k), hy = (float)(dead * (32767 - abs(cy)) * k);
+            dl->AddRectFilled(ImVec2(cc.x - hx, cc.y - hy), ImVec2(cc.x + hx, cc.y + hy), IM_COL32(90, 220, 245, 28));
+            dl->AddRect(ImVec2(cc.x - hx, cc.y - hy), ImVec2(cc.x + hx, cc.y + hy), ring, 0, 0, 1.0f * scale);
+        }
+        float t = 5 * scale;
+        dl->AddLine(ImVec2(cc.x - t, cc.y), ImVec2(cc.x + t, cc.y), grey, 1.0f * scale);
+        dl->AddLine(ImVec2(cc.x, cc.y - t), ImVec2(cc.x, cc.y + t), grey, 1.0f * scale);
+        bool live = shaped[st * 2] || shaped[st * 2 + 1];
+        dl->AddCircleFilled(ImVec2(c.x + raw[st * 2] * k, c.y + raw[st * 2 + 1] * k), 4.5f * scale, live ? warn : grey);
+        if (live)
+            dl->AddCircleFilled(ImVec2(c.x + shaped[st * 2] * k, c.y - shaped[st * 2 + 1] * k), 4.5f * scale, cyan);
+        dl->AddText(ImVec2(c.x - r, c.y - r), grey, st ? "R" : "L");
+    }
+    ImGui::Dummy(ImVec2(2 * (2 * r + pad) + gap, 2 * (r + pad)));
+    opt_text(UI_MENU_STICK_LEGEND);
+}
+
+// The deadzone steps: whole percents 0..40 and 7.63, the default (2500 of 32767, the runtime's original deadzone).
+enum { DEAD_STEPS = 42 };
+static const char *const *dead_list(bool names) {
+    static char text[2][DEAD_STEPS][12];
+    static const char *ptr[2][DEAD_STEPS];
+    if (!ptr[0][0])
+        for (int i = 0, pct = 0; i < DEAD_STEPS; i++) {
+            const char *v = i == 8 ? "7.63" : nullptr;
+            if (v) snprintf(text[0][i], sizeof text[0][i], "%s", v);
+            else snprintf(text[0][i], sizeof text[0][i], "%d", pct++);
+            snprintf(text[1][i], sizeof text[1][i], "%s %%", text[0][i]);
+            ptr[0][i] = text[0][i], ptr[1][i] = text[1][i];
+        }
+    return ptr[names];
+}
+
+// A deadzone row: "8" and "8.0" read as the same step; a value off the list (an edited xcx.ini) shows as it is.
+static void dead_row(const char *key, UiTextId label, UiTextId desc) {
+    const char *const *values = dead_list(false);
+    double v = cfg_double(key);
+    int cur = -1;
+    for (int i = 0; i < DEAD_STEPS; i++)
+        if (fabs(strtod(values[i], nullptr) - v) < 0.001) cur = i;
+    if (TEST_HOOKS_ON() && plan_running()) {   // the test plan logs what the row shows when it changes
+        static char shown[2][32];
+        char now[32];
+        snprintf(now, sizeof now, "%s", cur >= 0 ? dead_list(true)[cur] : cfg_value(key));
+        char *last = shown[strcmp(key, "XCX_STICK_DEADZONE_L") != 0];
+        if (strcmp(now, last)) {
+            snprintf(last, sizeof shown[0], "%s", now);
+            rt_log("menu: test hook: row %s shows %s (%s)", key, now, cur >= 0 ? "a step" : "off the list");
+        }
+    }
+    opt_choice_list(key, label, values, dead_list(true), DEAD_STEPS, desc, cur);
+}
+
+static void stick_rows(float scale) {
+    opt_group(UI_MENU_STICK_GROUP);
+    dead_row("XCX_STICK_DEADZONE_L", UI_MENU_STICK_DEAD_L, UI_MENU_STICK_DEAD_L_DESC);
+    dead_row("XCX_STICK_DEADZONE_R", UI_MENU_STICK_DEAD_R, UI_MENU_STICK_DEAD_R_DESC);
+    static const UiTextId shapes[] = {UI_MENU_STICK_SHAPE_AXIS, UI_MENU_STICK_SHAPE_ROUND};
+    opt_choice("XCX_STICK_DEADZONE_SHAPE", UI_MENU_STICK_SHAPE, shapes, 2, UI_MENU_STICK_SHAPE_DESC);
+    // the test plan's pictures show the stick rows: held every frame of a step, as opening the menu scrolls to the top
+    if (TEST_HOOKS_ON() && plan_in_step()) ImGui::SetScrollHereY(0.0f);
+    if (opt_button("##stick_calibrate", UI_MENU_STICK_CALIBRATE, UI_MENU_STICK_CALIBRATE_DESC, cal_tick()) &&
+        g_cal.state == CAL_IDLE) {
+        g_cal.state = CAL_WAIT;
+        g_cal.start = plat_now_ns();
+        g_cal.note_until = 0;
+    }
+    bool clear_shown = cfg_is_set("XCX_STICK_CENTER_L") || cfg_is_set("XCX_STICK_CENTER_R");
+    if (TEST_HOOKS_ON() && plan_running()) {   // the test plan logs whether the Clear row is there
+        static int clear_logged = -1;
+        if (clear_logged != (int)clear_shown) {
+            clear_logged = clear_shown;
+            rt_log("menu: test hook: Clear stick calibration %s", clear_shown ? "shown" : "hidden");
+        }
+    }
+    if (clear_shown) {
+        if (opt_button("##stick_clear", UI_MENU_STICK_CLEAR, UI_MENU_STICK_CLEAR_DESC)) {
+            static const char *const keys[] = {"STICK_CENTER_L", "STICK_CENTER_R"};   // cfg_reset takes them without XCX_
+            cfg_reset(keys, 2);
+            opt_save_soon();
+        }
+    }
+    stick_view(scale);
+}
+
+// "in use: Right" under Automatic: the confirm button Automatic picked for the connected pad (input.c pad_layout_get),
+// so the row says which physical button confirms without opening the description (#225). NULL without a pad or when a
+// button is chosen outright.
 static const char *pad_layout_note(void) {
-    int got = input_pad_layout();
-    if (got < 0 || strcmp(cfg_value("XCX_PAD_LAYOUT"), "auto")) return nullptr;
+    int l = input_pad_layout();
+    const char *set = cfg_value("XCX_PAD_LAYOUT");
+    if (l < 0 || (strcasecmp(set, "nintendo") == 0 || strcasecmp(set, "xbox") == 0)) return nullptr;
     static char note[96];
     snprintf(note, sizeof note, menu_text(UI_MENU_PAD_LAYOUT_IN_USE),
-             menu_text(got == PAD_LAYOUT_XBOX ? UI_MENU_PAD_LAYOUT_XBOX : UI_MENU_PAD_LAYOUT_NINTENDO));
+             menu_text(l == PAD_LAYOUT_XBOX ? UI_MENU_PAD_LAYOUT_XBOX : UI_MENU_PAD_LAYOUT_NINTENDO));
     return note;
 }
 
 static void tab_controls(float scale) {
     opt_begin("##controls", scale);
+    static const char *const glyph_values[] = {"auto","original","playstation","xbox","steam","keyboard"};
+    static const char *const glyph_names[] = {"Automatic","Nintendo Switch","PlayStation","Xbox","Steam Controller","Keyboard/Mouse"};
+    if (!glyph_build_supported()) opt_disable_next(UI_MENU_GLYPH_UNSUPPORTED);
+    opt_choice_list("XCX_GLYPH_STYLE", UI_MENU_GLYPH_STYLE, glyph_values, glyph_names, GLYPH_STYLE_COUNT,
+                    UI_MENU_GLYPH_STYLE_DESC);
+    static const char *const appearance_values[] = {"colored","standard"};
+    static const char *const appearance_names[] = {"Colored","Standard"};
+    if (!glyph_build_supported()) opt_disable_next(UI_MENU_GLYPH_UNSUPPORTED);
+    opt_choice_list("XCX_GLYPH_APPEARANCE", UI_MENU_GLYPH_APPEARANCE, appearance_values, appearance_names, 2,
+                    UI_MENU_GLYPH_APPEARANCE_DESC);
     static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX};
     opt_choice("XCX_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 3, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note());
     opt_toggle("XCX_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
@@ -601,15 +1114,101 @@ static void tab_controls(float scale) {
     opt_slider("XCX_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
     opt_toggle("XCX_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
     opt_slider("XCX_MOUSE_SENS", UI_MENU_MOUSE_SENS, 0, 10, UI_MENU_MOUSE_SENS_DESC, 0.1f, "%.1f");
+    stick_rows(scale);
     binds_rows(scale);
     opt_end();
     binds_after_page();
 }
 
-static void tab_menu(float scale) {
-    opt_begin("##menu", scale);
-    static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU};
-    opt_choice("XCX_MENU_LANG", UI_MENU_MENU_LANG, langs, 3, UI_MENU_MENU_LANG_DESC);
+// Built-in cheats whose description carries a note of its own.
+static UiTextId cheat_note(const CheatRow &c) {
+    if (strcmp(c.source, CHEATS_BUILTIN)) return UI_TEXT_COUNT;
+    // The chest cheats leave a chest alone when its drop row holds a key item (tools/data/cheats, docs/cheats.md).
+    if (!strcmp(c.name, "Silver Chests Always") || !strcmp(c.name, "Gold Chests Always")) return UI_CHEATS_CHEST_NOTE;
+    return UI_TEXT_COUNT;
+}
+
+// ---- Cheats: the built-in cheats or each mod folder's (cheats.c), one list at a time when there are both, so a
+// player's own cheats are not at the end of the long built-in list. Nothing here is a setting: the rows are built from
+// the cheat files and cheats-enabled.txt keeps them.
+static void tab_cheats(float scale) {
+    opt_begin("##cheats", scale);
+    char line[4400];
+    int n = cheats_count();
+    if (n) opt_text(UI_CHEATS_WARN, true);
+    else opt_text(UI_CHEATS_NONE);
+    int counts[2] = {0, 0};   // rows a player can see: built-in, from cheat files
+    for (int i = 0; i < n; i++) {
+        CheatRow c = cheats_row(i);
+        size_t len_name = strlen(c.name);
+        bool label = len_name > 8 && !strncmp(c.name, "--- ", 4) && !strcmp(c.name + len_name - 4, " ---");
+        if (!label && c.state != CHEAT_HIDDEN) counts[strcmp(c.source, CHEATS_BUILTIN) != 0]++;
+    }
+    static int shown = -1;   // 0 built-in, 1 cheat files; first the player's own when there are any
+    if (shown < 0 || !counts[shown]) shown = counts[1] ? 1 : 0;
+    if (counts[0] && counts[1]) {
+        char value[96];
+        snprintf(value, sizeof value, menu_text(shown ? UI_CHEATS_LIST_FILES : UI_CHEATS_LIST_BUILTIN), counts[shown]);
+        if (opt_button("##cheats_list", UI_CHEATS_LIST, UI_CHEATS_LIST_DESC, value)) shown ^= 1;
+    }
+    const char *group = NULL;
+    for (int i = 0; i < n; i++) {
+        CheatRow c = cheats_row(i);
+        if ((strcmp(c.source, CHEATS_BUILTIN) != 0) != (shown == 1)) continue;
+        if (!group || strcmp(group, c.source)) {   // a heading per source, as the rows come in source order
+            group = c.source;
+            ImGui::Dummy(ImVec2(0, 6 * scale));
+            opt_text_raw(c.source);
+            if (!strcmp(c.source, CHEATS_BUILTIN)) opt_text(UI_CHEATS_CREDITS);
+        }
+        size_t len_name = strlen(c.name);   // "--- Combat ---": a group label of the cheat list
+        if (len_name > 8 && !strncmp(c.name, "--- ", 4) && !strcmp(c.name + len_name - 4, " ---")) {
+            snprintf(line, sizeof line, "%.*s", (int)(len_name - 8), c.name + 4);
+            opt_group_raw(line);
+            continue;
+        }
+        if (c.state == CHEAT_HIDDEN) continue;   // a code cave, a restore or a note: nothing of its own to switch
+        char id[32], desc[1024];
+        snprintf(id, sizeof id, "##cheat%d", i);
+        int builtin = !strcmp(c.source, CHEATS_BUILTIN);
+        bool runs = c.state == CHEAT_OK || c.state == CHEAT_PATCHED;
+        int len = snprintf(desc, sizeof desc, "%s",
+                           menu_text(c.state == CHEAT_WRITES_CODE ? UI_CHEATS_CODE
+                                     : c.state == CHEAT_NOT_BUILT ? UI_CHEATS_NOT_BUILT
+                                     : c.state == CHEAT_UNSUPPORTED ? UI_CHEATS_UNSUPPORTED
+                                     : c.state == CHEAT_MALFORMED ? UI_CHEATS_BAD
+                                     : c.master                   ? UI_CHEATS_MASTER
+                                     : c.refused                  ? UI_CHEATS_REFUSED
+                                     : c.state == CHEAT_PATCHED   ? UI_CHEATS_PATCHED
+                                     : builtin                    ? UI_CHEATS_BUILTIN
+                                                                  : UI_CHEATS_DESC));
+        if (len > 0 && len < (int)sizeof desc && c.state == CHEAT_UNSUPPORTED && *c.note)
+            len += snprintf(desc + len, sizeof desc - len, "\n\n%s", c.note);
+        if (len > 0 && len < (int)sizeof desc && c.buttons)
+            len += snprintf(desc + len, sizeof desc - len, menu_text(UI_CHEATS_BUTTONS), (unsigned)c.buttons);
+        UiTextId note = cheat_note(c);
+        if (note != UI_TEXT_COUNT && len > 0 && len < (int)sizeof desc)
+            snprintf(desc + len, sizeof desc - len, "%s", menu_text(note));
+        if (c.state == CHEAT_WRITES_CODE || c.state == CHEAT_UNSUPPORTED) opt_disable_next(UI_CHEATS_NOTE_CODE);
+        else if (c.state == CHEAT_NOT_BUILT) opt_disable_next(UI_CHEATS_NOTE_SETUP);
+        else if (c.state == CHEAT_MALFORMED) opt_disable_next(UI_CHEATS_NOTE_BAD);
+        else if (c.master) opt_disable_next(UI_CHEATS_NOTE_MASTER);
+        if (opt_row_text(id, c.name, desc, (c.enabled || c.master) && runs) && runs && !c.master)
+            cheats_set(i, !c.enabled);
+    }
+    opt_group(UI_CHEATS_WHERE);
+    if (opt_button("##cheats_reload", UI_CHEATS_RELOAD, UI_CHEATS_RELOAD_DESC)) cheats_reload();
+    if (cheats_other_builds()) {
+        snprintf(line, sizeof line, menu_text(UI_CHEATS_OTHER_BUILDS), cheats_other_builds());
+        opt_text_raw(line);
+    }
+    snprintf(line, sizeof line, menu_text(UI_CHEATS_BUILD), *cheats_build_id() ? cheats_build_id() : "?");
+    opt_text_raw(line);
+    const char *dir = romfs_mods_dir();
+    if (dir) {
+        snprintf(line, sizeof line, "%s", dir);
+        opt_text_raw(line);
+    }
     opt_end();
 }
 
@@ -666,6 +1265,144 @@ static const char *action_value(const ActionNote &a, UiTextId done_text) {
 
 static void action_done(ActionNote &a, bool ok) { a = {plat_now_ns() + 3000000000ull, ok ? 1 : -1}; }
 
+// "Make a bug report": bug_report_write on a thread of its own (a long log takes a while to pack), then the folder opens
+// and the zip's path shows under the button until the game ends. The save goes in only when the opt-in row is on,
+// which starts off in every run.
+enum { REPORT_IDLE, REPORT_BUSY, REPORT_DONE, REPORT_FAILED };
+static struct {
+    std::atomic<int> state{REPORT_IDLE};
+    bool with_save, open_folder;
+    char *info;                       // sysinfo_text, made on the menu's thread
+    char path[PLAT_PATH_MAX * 2];
+} g_report;
+static bool g_report_save;
+static int g_report_focus;            // the test hook: the Advanced tab scrolls to the button, this many frames
+
+static void report_thread(void *arg) {
+    (void)arg;
+    bool ok = !bug_report_write(g_report.with_save, g_report.info, g_report.path, sizeof g_report.path);
+    free(g_report.info);
+    g_report.info = nullptr;
+    if (ok && g_report.open_folder) {
+        char dir[sizeof g_report.path];
+        snprintf(dir, sizeof dir, "%s", g_report.path);
+        if (char *s = plat_last_sep(dir)) *s = 0;
+        plat_open_folder(dir);
+    }
+    g_report.state.store(ok ? REPORT_DONE : REPORT_FAILED);
+}
+
+static void report_start(bool with_save, bool open_folder) {
+    if (g_report.state.load() == REPORT_BUSY) return;
+    g_report.with_save = with_save;
+    g_report.open_folder = open_folder;
+    g_report.info = (char *)malloc(16384);
+    if (g_report.info && sysinfo_text(g_report.info, 16384) <= 0) g_report.info[0] = 0;
+    g_report.state.store(REPORT_BUSY);
+    if (!plat_thread_spawn(report_thread, nullptr, "bug_report", 0)) {
+        free(g_report.info);
+        g_report.info = nullptr;
+        g_report.state.store(REPORT_FAILED);
+    }
+}
+
+static void report_rows(void) {
+    int st = g_report.state.load();
+    if (g_report_focus) {   // a few frames: on the page's first frame ImGui does not know its height yet
+        opt_focus_key("##reset");   // the page's last row: the button and the path above it show too
+        g_report_focus--;
+    }
+    if (opt_button("##bug_report_save", UI_MENU_BUG_REPORT_SAVE, UI_MENU_BUG_REPORT_SAVE_DESC,
+                   menu_text(g_report_save ? UI_MENU_ON : UI_MENU_OFF)))
+        g_report_save = !g_report_save;
+    const char *value = st == REPORT_BUSY ? menu_text(UI_MENU_BUG_REPORT_BUSY)
+                      : st == REPORT_FAILED ? menu_text(UI_MENU_ACTION_FAILED) : "";
+    if (opt_button("##bug_report", UI_MENU_BUG_REPORT, UI_MENU_BUG_REPORT_DESC, value)) report_start(g_report_save, true);
+    if (st == REPORT_DONE) {
+        char line[sizeof g_report.path + 64];
+        snprintf(line, sizeof line, menu_text(UI_MENU_BUG_REPORT_DONE), g_report.path);
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("%s", line);
+        ImGui::PopTextWrapPos();
+    }
+}
+
+// The shader group's buttons (gfx_shader.c): "Prepare shaders now" shows the pass's progress, or for a few seconds what
+// a press found; "Clear shader cache" asks first (shader_clear_confirm), and while its mark is set a press takes it back.
+static int g_prep_note = -1;            // the last press's GFX_PREPARE_*; -1 none
+static uint64_t g_prep_note_until;
+static int g_clear_pending = -1;        // the clear mark (a file check once, then kept with the presses); -1 not read yet
+static int g_clear_failed;              // the last press could not write or delete the mark
+static uint64_t g_clear_failed_until;
+
+static bool shader_buttons(void) {      // true: the clear button wants its confirmation
+    char state[96] = "";
+    int64_t done = 0, total = 0;
+    if (gfx_shader_prepare_progress(&done, &total)) {
+        int pct = total > 0 ? (int)(done * 100 / total) : 0;   // 100 only once the list is written (as the corner)
+        snprintf(state, sizeof state, menu_text(UI_MENU_SHADER_PREPARE_STATE_RUNNING), pct > 99 ? 99 : pct);
+    } else if (g_prep_note >= 0 && plat_now_ns() < g_prep_note_until) {
+        if (g_prep_note == GFX_PREPARE_DONE) snprintf(state, sizeof state, "%s", menu_text(UI_MENU_SHADER_PREPARE_STATE_DONE));
+        if (g_prep_note == GFX_PREPARE_NO_SEED)
+            snprintf(state, sizeof state, "%s", menu_text(UI_MENU_SHADER_PREPARE_STATE_NO_SEED));
+        if (g_prep_note == GFX_PREPARE_UNAVAILABLE)
+            snprintf(state, sizeof state, "%s", menu_text(UI_MENU_SHADER_PREPARE_STATE_UNAVAILABLE));
+    }
+    if (opt_button("##shader_prepare_now", UI_MENU_SHADER_PREPARE_NOW, UI_MENU_SHADER_PREPARE_NOW_DESC, state)) {
+        g_prep_note = gfx_shader_prepare_now();
+        g_prep_note_until = plat_now_ns() + 4000000000ull;
+        rt_log("menu: Prepare shaders now: %s", g_prep_note == GFX_PREPARE_STARTED ? "started"
+                                                : g_prep_note == GFX_PREPARE_RUNNING ? "already running"
+                                                : g_prep_note == GFX_PREPARE_DONE    ? "already prepared"
+                                                : g_prep_note == GFX_PREPARE_NO_SEED ? "no shader list"
+                                                                                     : "not available");
+    }
+    if (g_clear_pending < 0) g_clear_pending = gfx_shader_cache_clear_pending();
+    if (opt_button("##shader_clear", UI_MENU_SHADER_CLEAR, UI_MENU_SHADER_CLEAR_DESC,
+                   g_clear_failed && plat_now_ns() < g_clear_failed_until ? menu_text(UI_MENU_SHADER_CLEAR_FAILED)
+                   : g_clear_pending                                     ? menu_text(UI_MENU_SHADER_CLEAR_PENDING)
+                                                                         : "")) {
+        if (!g_clear_pending) return true;
+        int ok = gfx_shader_cache_clear_request(0);
+        if (ok) g_clear_pending = 0;
+        g_clear_failed = !ok, g_clear_failed_until = plat_now_ns() + 4000000000ull;
+        rt_log("menu: Clear shader cache: %s", ok ? "taken back" : "the mark cannot be deleted");
+    }
+    return false;
+}
+
+// The clear button's confirmation, over the menu, like the reset's; Cancel has the cursor first.
+static void shader_clear_confirm(bool ask) {
+    if (ask) ImGui::OpenPopup("##shader_clear_confirm");
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("##shader_clear_confirm", nullptr,
+                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+    g_modal = true;
+    ImGui::TextUnformatted(menu_text(UI_MENU_SHADER_CLEAR_CONFIRM));
+    ImGui::Spacing();
+    const char *yes = menu_text(UI_MENU_SHADER_CLEAR_YES), *no = menu_text(UI_MENU_RESET_NO);
+    const ImGuiStyle &st = ImGui::GetStyle();
+    float bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 4;
+    bool close = false;
+    if (ImGui::Button(no, ImVec2(bw, 0))) close = true;
+    if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    if (ImGui::Button(yes, ImVec2(bw, 0))) {
+        int ok = gfx_shader_cache_clear_request(1);
+        if (ok) g_clear_pending = 1;
+        g_clear_failed = !ok, g_clear_failed_until = plat_now_ns() + 4000000000ull;
+        rt_log("menu: Clear shader cache: %s", ok ? "marked for the next start" : "the mark cannot be written beside xcx.exe");
+        close = true;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close = true;
+    if (close) {
+        ImGui::CloseCurrentPopup();
+        opt_focus_key("##shader_clear");
+    }
+    ImGui::EndPopup();
+}
+
 static void tab_advanced(float scale) {
     static ActionNote copy_note, log_note;
     opt_begin("##advanced", scale);
@@ -675,8 +1412,13 @@ static void tab_advanced(float scale) {
     static const UiTextId preempt[] = {UI_MENU_PREEMPT_OFF, UI_MENU_PREEMPT_ON, UI_MENU_PREEMPT_INHERIT};   // 0|1|2
     opt_choice("XCX_ASYNC_PREEMPT", UI_MENU_ASYNC_PREEMPT, preempt, 3, UI_MENU_ASYNC_PREEMPT_DESC);
     opt_toggle("XCX_REPLAY_ASYNC", UI_MENU_REPLAY_ASYNC, UI_MENU_REPLAY_ASYNC_DESC);
+    if (cfg_bool("XCX_REPLAY_ASYNC")) {   // a sub-row: the snapshot exists only with the replay on its own thread
+        opt_indent_next();
+        opt_toggle("XCX_MIRROR_COW", UI_MENU_MIRROR_COW, UI_MENU_MIRROR_COW_DESC);
+    }
     opt_toggle("XCX_FREE_CORES", UI_MENU_FREE_CORES, UI_MENU_FREE_CORES_DESC);
     opt_toggle("XCX_TIMER_1MS", UI_MENU_TIMER_1MS, UI_MENU_TIMER_1MS_DESC);
+    opt_toggle("XCX_FAST_CORES", UI_MENU_FAST_CORES, UI_MENU_FAST_CORES_DESC);
 
     opt_group(UI_MENU_GROUP_SHADERS);
     static const UiTextId wait[] = {UI_MENU_PIPE_WAIT_DEFAULT, UI_MENU_PIPE_WAIT_DRAW};
@@ -688,6 +1430,16 @@ static void tab_advanced(float scale) {
     opt_toggle("XCX_PIPE_PREBUILD", UI_MENU_PIPE_PREBUILD, UI_MENU_PIPE_PREBUILD_DESC);
     row_threads("XCX_PREWARM_XLATE", UI_MENU_PREWARM_XLATE, UI_MENU_PREWARM_XLATE_DESC);
     opt_toggle("XCX_GPL", UI_MENU_GPL, UI_MENU_GPL_DESC);
+    opt_toggle("XCX_SHADER_PREPARE", UI_MENU_SHADER_PREPARE, UI_MENU_SHADER_PREPARE_DESC);
+    {
+        static const char *const vals[] = {"", "1", "2", "4", "8", "16"};   // cfg.c: 1..16
+        enum { N = sizeof vals / sizeof *vals };
+        const char *names[N] = {menu_text(UI_MENU_AUTO)};
+        for (int i = 1; i < N; i++) names[i] = vals[i];
+        opt_choice_list("XCX_SHADER_PREPARE_THREADS", UI_MENU_SHADER_PREPARE_THREADS, vals, names, N,
+                        UI_MENU_SHADER_PREPARE_THREADS_DESC);
+    }
+    bool ask_clear = shader_buttons();
 
     opt_group(UI_MENU_GROUP_TEXMEM);
     static const UiTextId astc[] = {UI_MENU_ASTC_AUTO, UI_MENU_ASTC_GPU, UI_MENU_ASTC_NATIVE, UI_MENU_ASTC_CPU};
@@ -704,6 +1456,7 @@ static void tab_advanced(float scale) {
     opt_toggle("XCX_BIND_SKIP", UI_MENU_BIND_SKIP, UI_MENU_BIND_SKIP_DESC);
     opt_toggle("XCX_SHADER_MEMO", UI_MENU_SHADER_MEMO, UI_MENU_SHADER_MEMO_DESC);
     opt_toggle("XCX_PIPE_MEMO", UI_MENU_PIPE_MEMO, UI_MENU_PIPE_MEMO_DESC);
+    opt_toggle("XCX_DYN_DELTA", UI_MENU_DYN_DELTA, UI_MENU_DYN_DELTA_DESC);
     opt_toggle("XCX_TEX_MEMO", UI_MENU_TEX_MEMO, UI_MENU_TEX_MEMO_DESC);
     opt_toggle("XCX_DESC_TEMPLATE", UI_MENU_DESC_TEMPLATE, UI_MENU_DESC_TEMPLATE_DESC);
     opt_toggle("XCX_PUSH_SKIP", UI_MENU_PUSH_SKIP, UI_MENU_PUSH_SKIP_DESC);
@@ -737,6 +1490,7 @@ static void tab_advanced(float scale) {
         static char text[16384];
         action_done(copy_note, sysinfo_text(text, sizeof text) > 0 && plat_clipboard_set(text));
     }
+    report_rows();
     bool ask = opt_button("##reset", UI_MENU_RESET, UI_MENU_RESET_DESC);
     opt_end();
     if (ask) ImGui::OpenPopup("##reset_confirm");   // at the level BeginPopupModal looks it up
@@ -768,30 +1522,53 @@ static void tab_advanced(float scale) {
         }
         ImGui::EndPopup();
     }
+    shader_clear_confirm(ask_clear);
 }
 
-static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN, UI_MENU_TAB_GAME, UI_MENU_TAB_SOUND,
-                                              UI_MENU_TAB_CONTROLS, UI_MENU_TAB_MENU, UI_MENU_TAB_ADVANCED};
+static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_DISPLAY, UI_MENU_TAB_GRAPHICS, UI_MENU_TAB_GAME,
+                                              UI_MENU_TAB_SOUND, UI_MENU_TAB_CONTROLS, UI_MENU_TAB_ADVANCED,
+                                              UI_MENU_TAB_MODS, UI_MENU_TAB_CHEATS};
 static int g_tab;               // the tab shown
+static uint64_t g_registered_epoch;
+static char g_registered_owner[65];
 static int g_tab_request = -1;  // select this tab at the next layout; -1 none
 static int g_focus_page = -1;   // this tab's first row takes the cursor once it is shown; -1 none
 
-// ---- the text entry (swkbd_sdl.c): a field over the last game image while the game waits for the answer. A or Plus on
-// the gamepad and Enter confirm, B and Esc cancel; the gamepad's buttons count once seen released, so the press that
+// ---- the text entry (swkbd_sdl.c): a field and controller keyboard over the last game image. A activates a grid key;
+// Plus or the OK cell and Enter confirm, B or the Cancel cell and Esc cancel; the gamepad's buttons count once seen released, so the press that
 // opened the entry does not answer it. The fields below belong to the present path while g_text is set; text_lock
 // orders menu_text_poll's read of the answer after the frame that wrote it.
 static PlatMutex text_lock = PLAT_MUTEX_INIT;
 static char g_text_buf[(KB_LIMIT + 1) * 3], g_text_prompt[0x101 * 3];
 static int g_text_max, g_text_min, g_text_digits, g_text_focus, g_text_answer, g_text_frames;
 static uint32_t g_text_disabled;
+static int g_text_row, g_text_col, g_text_upper, g_text_shift, g_text_once, g_text_edit, g_text_select_initial;
+static int g_text_pad_ready, g_text_repeat_dir = -1;
+static uint64_t g_text_repeat_at;
+static const int text_columns[] = {11, 10, 10, 8, 1, 2};
+static const char *const text_letters[] = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"};
+enum { TEXT_CASE = -1, TEXT_BACKSPACE = -2, TEXT_OK = -3, TEXT_CANCEL = -4, TEXT_DELETE = -5, TEXT_LEFT = -6, TEXT_RIGHT = -7, TEXT_SHIFT = -8 };
+
+static void registered_route(bool &open,bool text){
+    if(g_registered_epoch){ModMenuEntry current;if(!open){g_registered_epoch=0;}else if(text||g_failed_flag()||mod_menu_epoch()!=g_registered_epoch||!mod_menu_snapshot(&current)||strcmp(current.owner,g_registered_owner)){set_open(0);open=false;g_registered_epoch=0;}}
+    ModMenuEntry requested;if(mod_menu_take(&requested)&&!open&&!text&&!g_failed_flag()){
+        mods_page_select(requested.owner,requested.page);g_tab_request=TAB_MODS;g_registered_epoch=requested.epoch;snprintf(g_registered_owner,sizeof g_registered_owner,"%s",requested.owner);set_open(1);open=true;
+    }
+
+}
 
 extern "C" void menu_text_begin(const char *prompt, const char *initial, int max_len, int min_len, uint32_t disabled,
                                 int digits_only) {
+    mod_ui_interaction(0);
     plat_mutex_lock(&text_lock);
     snprintf(g_text_prompt, sizeof g_text_prompt, "%s", prompt);
     snprintf(g_text_buf, sizeof g_text_buf, "%s", initial);
     g_text_max = max_len, g_text_min = min_len, g_text_disabled = disabled, g_text_digits = digits_only;
     g_text_focus = 1, g_text_answer = g_text_frames = 0;
+    g_text_row = 1, g_text_col = g_text_upper = g_text_shift = g_text_once = g_text_edit = 0;
+    g_text_pad_ready = 0;
+    g_text_select_initial = 1;
+    g_text_repeat_dir = -1;
     g_reset.store(1);
     g_text.store(1);
     plat_mutex_unlock(&text_lock);
@@ -827,9 +1604,53 @@ static int text_units(const char *s, int max, int *cut) {
 }
 
 static int text_callback(ImGuiInputTextCallbackData *d) {
-    if (d->EventFlag == ImGuiInputTextFlags_CallbackCharFilter)   // the applet's disabled keys
+    if (d->EventFlag == ImGuiInputTextFlags_CallbackCharFilter)
         return d->EventChar > 0xffff || !swkbd_allowed((uint16_t)d->EventChar, g_text_disabled, g_text_digits);
-    int cut;   // CallbackEdit: the length the game allows
+    g_text_select_initial = 0;
+    if (int edit = g_text_edit) {
+        g_text_edit = 0;
+        bool movement = edit == TEXT_LEFT || edit == TEXT_RIGHT;
+        bool deletion = edit == TEXT_BACKSPACE || edit == TEXT_DELETE;
+        bool allowed = movement || deletion || swkbd_allowed((uint16_t)edit, g_text_disabled, g_text_digits);
+        if (allowed) {
+            int start = ImMin(d->SelectionStart, d->SelectionEnd);
+            int end = ImMax(d->SelectionStart, d->SelectionEnd);
+            if (movement) {
+                int pos = start != end ? (edit == TEXT_LEFT ? start : end) : d->CursorPos;
+                if (start == end && edit == TEXT_LEFT && pos) {
+                    --pos;
+                    while (pos && ((unsigned char)d->Buf[pos] & 0xc0) == 0x80) --pos;
+                } else if (start == end && edit == TEXT_RIGHT && pos < d->BufTextLen) {
+                    ++pos;
+                    while (pos < d->BufTextLen && ((unsigned char)d->Buf[pos] & 0xc0) == 0x80) ++pos;
+                }
+                d->CursorPos = d->SelectionStart = d->SelectionEnd = pos;
+            } else {
+                if (edit == TEXT_BACKSPACE && start == end) {
+                    end = d->CursorPos;
+                    start = end;
+                    if (start) {
+                        --start;
+                        while (start && ((unsigned char)d->Buf[start] & 0xc0) == 0x80) --start;
+                    }
+                }
+                if (edit == TEXT_DELETE && start == end) {
+                    start = end = d->CursorPos;
+                    if (end < d->BufTextLen) {
+                        ++end;
+                        while (end < d->BufTextLen && ((unsigned char)d->Buf[end] & 0xc0) == 0x80) ++end;
+                    }
+                }
+                if (end > start) d->DeleteChars(start, end - start);
+                if (!deletion) {
+                    char c = (char)edit;
+                    d->InsertChars(d->CursorPos, &c, &c + 1);
+                    g_text_once = 0;
+                }
+            }
+        }
+    }
+    int cut;
     if (g_text_max > 0) {
         text_units(d->Buf, g_text_max, &cut);
         if (cut >= 0) d->DeleteChars(cut, d->BufTextLen - cut);
@@ -837,16 +1658,144 @@ static int text_callback(ImGuiInputTextCallbackData *d) {
     return 0;
 }
 
-// The gamepad's answer this frame: 1 A or Plus, -1 B, 0 none
+static float text_key_units(int row, int col) {
+    if (row == 0 && col == 10) return 2;
+    if (row == 2 && col == 0) return 1.5f;
+    if (row == 3 && col == 0) return 2;
+    if (row == 4) return 6;
+    if (row == 5) return 2;
+    return 1;
+}
+
+static const float text_indent[] = {0, 0.5f, 0, 0, 3, 8};
+static float text_key_center(int row, int col) {
+    float x = text_indent[row];
+    for (int i = 0; i < col; i++) x += text_key_units(row, i);
+    return x + text_key_units(row, col) * 0.5f;
+}
+
+static int text_key(int row, int col) {
+    if (row == 0 && col == 10) return TEXT_BACKSPACE;
+    if (row == 2 && col == 0) return TEXT_CASE;
+    if (row == 3 && col == 0) return TEXT_SHIFT;
+    if (row == 4) return ' ';
+    if (row == 5) return col == 0 ? TEXT_OK : TEXT_CANCEL;
+    int c = text_letters[row][col - (row == 2 || row == 3)];
+    return (g_text_upper != (g_text_shift || g_text_once)) && c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
+}
+
+static int text_activate(int key) {
+    if (key == TEXT_OK) return 1;
+    if (key == TEXT_CANCEL) return -1;
+    if (key == TEXT_CASE) g_text_upper = !g_text_upper;
+    else if (key == TEXT_SHIFT) g_text_once = !g_text_once;
+    else g_text_edit = key;
+    g_text_focus = 2;   // return from a mouse-operated grid cell without selecting the whole name again
+    return 0;
+}
+
+// Grid navigation is separate from the field's cursor. Only directions repeat; an activation needs a new press.
 static int text_pad(int reset) {
     uint64_t b;
     int32_t lx, ly;
-    input_pad_read(&b, &lx, &ly);
+    int have = input_pad_read(&b, &lx, &ly);
+    if (reset || !have || !ikb_foreground()) {
+        g_text_pad_ready = g_text_shift = 0;
+        g_text_repeat_dir = stick_dir = -1;
+        pad_prev = b;
+        return 0;
+    }
+    int dir = stick_to_dpad(lx, ly);
+    if (dir >= 0) b |= 1ull << dir;
+    if (!g_text_pad_ready) {
+        pad_prev = b;
+        if (!b) g_text_pad_ready = 1;
+        return 0;
+    }
+    g_text_shift = !!(b & 1ull << B_ZR);
     uint64_t down = b & ~pad_prev;
     pad_prev = b;
-    if (reset) return 0;
-    if (down & (1ull << B_A | 1ull << B_PLUS)) return 1;
-    return down & 1ull << B_B ? -1 : 0;
+    if (down & 1ull << B_B) return -1;
+    if (down & 1ull << B_PLUS) return 1;
+    if (down & 1ull << B_X) return text_activate(TEXT_BACKSPACE);
+    if (down & 1ull << B_Y) return text_activate(TEXT_DELETE);
+    if (down & 1ull << B_ZL) return text_activate(TEXT_CASE);
+    if (down & 1ull << B_L) return text_activate(TEXT_LEFT);
+    if (down & 1ull << B_R) return text_activate(TEXT_RIGHT);
+    int held = b & 1ull << B_LEFT ? B_LEFT : b & 1ull << B_RIGHT ? B_RIGHT
+             : b & 1ull << B_UP ? B_UP : b & 1ull << B_DOWN ? B_DOWN : -1;
+    uint64_t now = plat_now_ns();
+    bool step = held >= 0 && (held != g_text_repeat_dir || now >= g_text_repeat_at);
+    if (step) {
+        g_text_repeat_at = now + (held != g_text_repeat_dir ? 350000000ull : 90000000ull);
+        if (held == B_LEFT) g_text_col = (g_text_col + text_columns[g_text_row] - 1) % text_columns[g_text_row];
+        if (held == B_RIGHT) g_text_col = (g_text_col + 1) % text_columns[g_text_row];
+        if (held == B_UP || held == B_DOWN) {
+            float x = text_key_center(g_text_row, g_text_col);
+            g_text_row = (g_text_row + (held == B_UP ? 5 : 1)) % 6;
+            g_text_col = 0;
+            for (int col = 1; col < text_columns[g_text_row]; col++)
+                if (fabsf(text_key_center(g_text_row, col) - x) < fabsf(text_key_center(g_text_row, g_text_col) - x))
+                    g_text_col = col;
+        }
+    }
+    g_text_repeat_dir = held;
+    return down & 1ull << B_A ? text_activate(text_key(g_text_row, g_text_col)) : 0;
+}
+
+static int text_grid(float scale, bool short_text) {
+    ImGui::Spacing();
+    float width = ImGui::GetContentRegionAvail().x;
+    const float gap = ImGui::GetStyle().ItemSpacing.x * 0.4f;
+    int answer = 0;
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, gap));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2 * scale, 8 * scale));
+    for (int row = 0; row < 6; row++) {
+        float cell = (width - gap * 11) / 12;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + text_indent[row] * (cell + gap));
+        for (int col = 0; col < text_columns[row]; col++) {
+            if (col) ImGui::SameLine();
+            int key = text_key(row, col);
+            char letter[] = {(char)key, 0};
+            const char *label = key == TEXT_CASE ? "##caps"
+                              : key == TEXT_SHIFT ? "##shift"
+                              : key == ' ' ? ui_text(UI_SWKBD_SPACE)
+                              : key == TEXT_BACKSPACE ? ui_text(UI_SWKBD_BACKSPACE)
+                              : key == TEXT_OK ? ui_text(UI_SWKBD_OK)
+                              : key == TEXT_CANCEL ? ui_text(UI_SWKBD_CANCEL) : letter;
+            bool selected = row == g_text_row && col == g_text_col;
+            bool disabled = key == TEXT_OK ? short_text : key > 0 && !swkbd_allowed((uint16_t)key, g_text_disabled, g_text_digits);
+            float units = text_key_units(row, col);
+            float key_width = units * cell + (units - 1) * gap;
+            bool lit = key == TEXT_CASE ? g_text_upper : key == TEXT_SHIFT && (g_text_shift || g_text_once);
+            ImGui::PushID(row * 16 + col);
+            if (selected || lit) ImGui::PushStyleColor(ImGuiCol_Button, lit ? ImVec4(0.08f, 0.58f, 0.42f, 1) : ImVec4(0.08f, 0.48f, 0.59f, 1));
+            ImGui::BeginDisabled(disabled);
+            if (ImGui::ButtonEx(label, ImVec2(key_width, 46 * scale), ImGuiButtonFlags_NoNavFocus)) {
+                g_text_row = row; g_text_col = col;
+                answer = text_activate(key);
+            }
+            ImGui::EndDisabled();
+            if (key == TEXT_CASE || key == TEXT_SHIFT) {
+                ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+                float x = (min.x + max.x) * 0.5f, y = (min.y + max.y) * 0.5f - 2 * scale;
+                float u = 9 * scale;
+                ImVec2 arrow[] = {{x, y-u}, {x+u, y}, {x+u*0.4f, y}, {x+u*0.4f, y+u*0.7f},
+                                  {x-u*0.4f, y+u*0.7f}, {x-u*0.4f, y}, {x-u, y}};
+                ImDrawList *draw = ImGui::GetWindowDrawList();
+                ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
+                draw->AddPolyline(arrow, IM_ARRAYSIZE(arrow), color, ImDrawFlags_Closed, 2 * scale);
+                if (key == TEXT_CASE) draw->AddLine(ImVec2(x-u*0.4f, y+u), ImVec2(x+u*0.4f, y+u), color, 2 * scale);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ui_text(key == TEXT_CASE ? UI_SWKBD_SHIFT : UI_SWKBD_MOMENTARY_SHIFT));
+            }
+            if (selected) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                IM_COL32(97, 222, 245, 255), ImGui::GetStyle().FrameRounding, 0, 2 * scale);
+            if (selected || lit) ImGui::PopStyleColor();
+            ImGui::PopID();
+        }
+    }
+    ImGui::PopStyleVar(2);
+    return answer;
 }
 
 // Test hook XCX_SWKBD_TEST=ok|cancel|type:<text>: OK or Cancel 30 frames into the entry; type: types <text> at frame
@@ -867,7 +1816,7 @@ static int text_test(ImGuiIO &io) {
 static int layout_text(uint32_t w, uint32_t h, float scale, int pad) {
     ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(0, 0, 0, 120));
     ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(fminf(w * 0.9f, 760 * scale), 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(fminf(w * 0.9f, 1040 * scale), 0), ImGuiCond_Always);
     ImGui::Begin("##text", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
     ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", ui_text(UI_SWKBD_TITLE));
@@ -876,24 +1825,24 @@ static int layout_text(uint32_t w, uint32_t h, float scale, int pad) {
     int answer = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ? -1 : pad;
     ImGui::SetNextItemWidth(-FLT_MIN);
     // the field keeps the keyboard: at the start, its text selected so typing replaces it, and after a click beside it
-    if (g_text_focus || (!ImGui::GetActiveID() && !ImGui::IsMouseDown(0))) ImGui::SetKeyboardFocusHere();
+    if (g_text_focus == 1) {
+        // The widget id is reused across requests; never apply the previous request's deactivated buffer.
+        GImGui->InputTextDeactivatedState.ID = 0;
+        if (ImGuiInputTextState *state = ImGui::GetInputTextState(ImGui::GetID("##text_field")))
+            state->ReloadUserBufAndSelectAll();
+    }
+    bool select_initial = g_text_select_initial != 0;
+    if (g_text_focus == 1 || (ImGui::GetActiveID() != ImGui::GetID("##text_field") &&
+                           (g_text_focus || (!ImGui::GetActiveID() && !ImGui::IsMouseDown(0)))))
+        ImGui::SetKeyboardFocusHere();
     g_text_focus = 0;
     if (ImGui::InputText("##text_field", g_text_buf, sizeof g_text_buf,
-                         ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll |
-                             ImGuiInputTextFlags_CallbackCharFilter | ImGuiInputTextFlags_CallbackEdit,
+                         ImGuiInputTextFlags_EnterReturnsTrue | (select_initial ? ImGuiInputTextFlags_AutoSelectAll : 0) |
+                             ImGuiInputTextFlags_CallbackCharFilter | ImGuiInputTextFlags_CallbackEdit | ImGuiInputTextFlags_CallbackAlways,
                          text_callback) && !answer)
         answer = 1;
-    ImGui::TextDisabled("%s", ui_text(UI_SWKBD_PAD_HINT));
-    const ImGuiStyle &st = ImGui::GetStyle();
-    const char *ok = ui_text(UI_SWKBD_OK), *cancel = ui_text(UI_SWKBD_CANCEL);
-    float bw = fmaxf(ImGui::CalcTextSize(ok).x, ImGui::CalcTextSize(cancel).x) + st.FramePadding.x * 4;
-    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - st.WindowPadding.x - bw * 2 - st.ItemSpacing.x);
-    int short_text = text_units(g_text_buf, 0, nullptr) < g_text_min;   // OK waits for the game's shortest length
-    ImGui::BeginDisabled(short_text);
-    if (ImGui::Button(ok, ImVec2(bw, 0))) answer = 1;
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button(cancel, ImVec2(bw, 0))) answer = -1;
+    int short_text = text_units(g_text_buf, 0, nullptr) < g_text_min;
+    if (int a = text_grid(scale, short_text)) answer = a;
     ImGui::End();
     return answer == 1 && short_text ? 0 : answer;
 }
@@ -916,22 +1865,26 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(version).x);
     ImGui::TextDisabled("%s", version);
 
-    int step = g_modal || binds_modal()                                                                  ? 0
+    bool popup_was_open=ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId);
+    int step = g_modal || binds_modal() || popup_was_open                                                                  ? 0
              : ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
              : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false) ? -1
                                                                                                          : 0;
-    if (step) g_tab_request = (g_tab + step + TAB_COUNT) % TAB_COUNT;
+    int tabs = cfg_bool("XCX_CHEATS") ? TAB_COUNT : TAB_CHEATS;   // the Cheats tab is last and shows while cheats are on
+    if (g_tab >= tabs) g_tab_request = TAB_GAME;   // cheats turned off on their own tab: back to the switch
+    if (step) g_tab_request = (g_tab + step + tabs) % tabs;
     if (g_tab_request >= 0) g_focus_page = g_tab_request;   // the new page's first row takes the cursor
 
     const ImGuiStyle &st = ImGui::GetStyle();
     float bottom = ImGui::GetFrameHeight() + st.ItemSpacing.y * 2;
     if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons)) {
-        for (int k = 0; k < TAB_COUNT; k++) {
+        for (int k = 0; k < tabs; k++) {
             char label[128];
             snprintf(label, sizeof label, "  %s  ###tab%d", menu_text(kTabNames[k]), k);   // the id stays per language
             if (!ImGui::BeginTabItem(label, nullptr, g_tab_request == k ? ImGuiTabItemFlags_SetSelected : 0)) continue;
             g_tab = k;
-            if (g_focus_page == k) {
+            bool focus_page = g_focus_page == k;
+            if (focus_page) {
                 opt_focus_first();
                 g_focus_page = -1;
             }
@@ -941,12 +1894,14 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
             // buttons and the tabs (up from "Continue" went to the tabs, down from the tabs to "Continue")
             opt_reserve_bottom(bottom);
             switch (k) {
-            case TAB_SCREEN: tab_screen(scale); break;
+            case TAB_DISPLAY: tab_display(scale); break;
+            case TAB_GRAPHICS: tab_graphics(scale); break;
             case TAB_GAME: tab_game(scale); break;
             case TAB_SOUND: tab_sound(scale); break;
             case TAB_CONTROLS: tab_controls(scale); break;
-            case TAB_MENU: tab_menu(scale); break;
             case TAB_ADVANCED: tab_advanced(scale); break;
+            case TAB_MODS: mods_page(scale,bottom,focus_page); break;
+            case TAB_CHEATS: tab_cheats(scale); break;
             }
             ImGui::EndTabItem();
         }
@@ -954,6 +1909,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
         ImGui::EndTabBar();
     }
 
+    if(g_tab!=TAB_MODS)mod_ui_interaction(0);
     // bottom row: the save status on the left, the two buttons on the right
     ImGui::Spacing();
     float y = ImGui::GetCursorPosY();
@@ -967,10 +1923,36 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     if (ImGui::Button(cont, ImVec2(bw, 0))) set_open(0);
     ImGui::SameLine();
     if (ImGui::Button(quit, ImVec2(bw, 0))) gfx_window_request_close();
-    bool was_modal = g_modal || binds_modal();
+    bool was_modal = g_modal || binds_modal() || popup_was_open;
     if (g_tab != TAB_ADVANCED) g_modal = false;
     if (!was_modal && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
         set_open(0);
+    ImGui::End();
+}
+
+// The Quit Game prompt over the dimmed game: No has the cursor first, and B or Esc answer No as well. Yes ends the
+// process as the window's close button does (gfx_window_closed): nothing is saved, a save already being written
+// finishes first.
+static void layout_quit(uint32_t w, uint32_t h) {
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(0, 0, 0, 120));
+    ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowFocus();
+    ImGui::Begin("##quit", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::TextUnformatted(menu_text(UI_QUIT_CONFIRM));
+    ImGui::Spacing();
+    const char *yes = menu_text(UI_QUIT_YES), *no = menu_text(UI_QUIT_NO);
+    const ImGuiStyle &st = ImGui::GetStyle();
+    float bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 8;
+    bool back = ImGui::Button(no, ImVec2(bw, 0));
+    if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    if (ImGui::Button(yes, ImVec2(bw, 0))) {
+        rt_log("menu: quit prompt: yes");
+        gfx_window_request_close();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) back = true;
+    if (back && g_quit.exchange(0) == 1) set_open(0);
     ImGui::End();
 }
 
@@ -1091,13 +2073,29 @@ static void perf_label(UiTextId label, const ImVec4 &c) {
 
 static float perf_gb(float mb) { return mb < 0 ? -1 : mb / 1024; }
 
-// The picture lines: the window, the game image the present shows and the 3D scene it holds (resolution.c), how the
-// present scales the image to the window (gfx_present.c, the last present), the frame limit and the presentation mode
-// in use.
+// The temporal upscaler that ran last (vk_dlss.c vk_dlss_mode): DLAA when DLSS draws at the game resolution (render
+// scale 100), DLSS with its quality mode, or off. The Scaling line is only how the present fits the picture to the
+// window, so with DLAA running it said "none (1:1)" and nothing said DLAA ran (#222). Upscaler = dlss chosen while the
+// game runs starts after a restart (vk_dlss_wanted); the line says so, as XC3's overlay does.
+static void perf_upscaler(char *b, size_t n) {
+    char run[48];
+    const char *mode = vk_dlss_mode();
+    if (mode && !strcmp(mode, "DLAA")) snprintf(run, sizeof run, "%s", menu_text(UI_MENU_OV_TUP_DLAA));
+    else if (mode && *mode) snprintf(run, sizeof run, "%s %s", menu_text(UI_MENU_UPSCALER_DLSS), mode);
+    else if (mode) snprintf(run, sizeof run, "%s", menu_text(UI_MENU_UPSCALER_DLSS));
+    else snprintf(run, sizeof run, "%s", menu_text(UI_MENU_OV_TUP_OFF));
+    if (!strcmp(cfg_value("XCX_UPSCALER"), "dlss") && !vk_dlss_wanted())
+        snprintf(b, n, menu_text(UI_MENU_OV_FMT_TUP_PENDING), run, menu_text(UI_MENU_UPSCALER_DLSS));
+    else snprintf(b, n, "%s", run);
+}
+
+// The picture lines: the window, the game image the present shows and the 3D scene it holds (resolution.c), the
+// temporal upscaler (perf_upscaler), how the present scales the image to the window (gfx_present.c, the last present),
+// the frame limit and the presentation mode in use.
 static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
     unsigned out[2], scene[2];
     res_sizes(out, scene);
-    char v[6][64];
+    char v[7][64];
     snprintf(v[0], sizeof v[0], menu_text(UI_MENU_OV_FMT_SIZE), t->width, t->height);
     snprintf(v[1], sizeof v[1], menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)t->image_w, (unsigned)t->image_h);
     snprintf(v[2], sizeof v[2], menu_text(UI_MENU_OV_FMT_SCENE), scene[0], scene[1], scene[0] * 100.0 / out[0]);
@@ -1112,14 +2110,17 @@ static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
     if (hz > 0) snprintf(v[4], sizeof v[4], menu_text(UI_MENU_OV_FPS), hz);
     const char *pm = present_name(gfx_window_present_mode());
     snprintf(v[5], sizeof v[5], "%s", pm ? pm : menu_text(UI_MENU_OV_NONE));
-    static const UiTextId labels[6] = {UI_MENU_OV_WINDOW, UI_MENU_OV_OUTPUT, UI_MENU_OV_SCENE,
-                                       UI_MENU_OV_SCALING, UI_MENU_OV_LIMIT, UI_MENU_OV_PRESENT};
+    perf_upscaler(v[6], sizeof v[6]);
+    static const UiTextId labels[7] = {UI_MENU_OV_WINDOW, UI_MENU_OV_OUTPUT, UI_MENU_OV_SCENE,   UI_MENU_OV_SCALING,
+                                       UI_MENU_OV_LIMIT,  UI_MENU_OV_PRESENT, UI_MENU_OV_UPSCALER};
+    static const int order[7] = {0, 1, 2, 6, 3, 4, 5};   // the upscaler after the 3D scene it works on
     if (!ImGui::BeginTable("##perfp", 2, ImGuiTableFlags_SizingFixedFit)) return;
     float vw = 0;
     for (auto &s : v) vw = fmaxf(vw, ImGui::CalcTextSize(s).x);
     ImGui::TableSetupColumn("##p0", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("##p1", ImGuiTableColumnFlags_WidthFixed, vw);
-    for (int i = 0; i < 6; i++) {
+    for (int k = 0; k < 7; k++) {
+        int i = order[k];
         perf_label(labels[i], c);
         ImGui::TableNextColumn();
         perf_right(v[i], false);
@@ -1186,13 +2187,21 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     // per frame, averaged over the last half second; the labels' column stretches, so the numbers end at the panel's
     // right edge, and the table still asks for no more than its widest label and number
     if (ImGui::BeginTable("##perfw", 2, ImGuiTableFlags_SizingFixedFit)) {
-        static const PerfCol c1[] = {{UI_MENU_OV_FMT_MS, 888.88f}, {UI_MENU_OV_PER_FRAME, 888.8f}};
+        static const PerfCol c1[] = {{UI_MENU_OV_FMT_MS, 888.88f}, {UI_MENU_OV_PER_FRAME, 888.8f},
+                                     {UI_MENU_OV_FMT_PCT, 100}};
         ImGui::TableSetupColumn("##w0", ImGuiTableColumnFlags_WidthStretch);
-        perf_column("##w1", c1, 2);
+        perf_column("##w1", c1, 3);
         perf_label(UI_MENU_OV_REPLAY, wait_c);
         perf_cell(UI_MENU_OV_FMT_MS, s.replay_ms);
         perf_label(UI_MENU_OV_GPU_TIME, wait_c);
         perf_cell(UI_MENU_OV_FMT_MS, s.gpu_ms);
+        perf_label(UI_MENU_OV_PRESENT_TIME, wait_c);   // not in the row above: the present's own command buffer
+        perf_cell(UI_MENU_OV_FMT_MS, s.present_ms);
+        // the GPU row at the top counts every process; this is the game's own part, so work outside it shows apart
+        if (s.gpu_game_pct >= 0) {
+            perf_label(UI_MENU_OV_GPU_GAME, wait_c);
+            perf_cell(UI_MENU_OV_FMT_PCT, s.gpu_game_pct);
+        }
         perf_label(UI_MENU_OV_PIPE_WAIT, wait_c);
         perf_cell(UI_MENU_OV_FMT_MS, s.pipe_wait_ms);
         perf_label(UI_MENU_OV_SHADER_WAIT, wait_c);
@@ -1207,7 +2216,716 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     ImGui::End();
 }
 
+// ---- the test plan (XCX_MENU_TEST_CAL; test hooks, test_hooks.h; the lines are in the test hooks' comment above)
+// op: s step, k set, p pad, w wobble (ax[0] axis, ax[1] amplitude), c cal (ax[0] 1: nowait), C calwait, l clear,
+// u unplug, g plug, W world, S scriptdone, x close, z wait, r probe, h shot, T tab, F focus, B button, P padpress,
+// q click, Z hideui, e a line another file handles (run).
+enum { PLAN_MAX = 1024 };
+// How long a plan line waits before it logs that it is stuck and goes on: a calibration, a settings write, a pad
+// plugged back in; and the title and the save's load (a cold shader cache makes that slow).
+static const uint64_t PLAN_WAIT_NS = 120ull * 1000000000ull, PLAN_LOAD_NS = 900ull * 1000000000ull;
+struct PlanCmd { char op; char text[160]; int16_t ax[4]; TestPlanOp run; };
+
+// The items ImGui laid out, by label and box (its test engine hooks: IMGUI_ENABLE_TEST_ENGINE, which
+// tools/build_game.py sets unless --no-test-hooks), so the plan's padpress can find a button by its label and steer
+// the cursor there. Two buffers: the frame being laid out, and the last whole one, which lookups read. ImGui calls
+// the hooks only while TestEngineHookItems is set, which only a running plan with padpress lines does.
+struct SeenItem { ImGuiID id; ImRect bb; char label[96]; };
+enum { SEEN_MAX = 4096 };
+static SeenItem (*g_seen)[SEEN_MAX];   // two buffers, allocated with the plan (plan_parse): about 950 KB
+static int g_nseen[2], g_seen_cur;
+
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+static int g_seen_frame = -1;
+
+static void seen_frame(ImGuiContext *ctx) {
+    if (ctx->FrameCount == g_seen_frame) return;
+    g_seen_frame = ctx->FrameCount;
+    g_seen_cur ^= 1;
+    g_nseen[g_seen_cur] = 0;
+}
+
+void ImGuiTestEngineHook_ItemAdd(ImGuiContext *ctx, ImGuiID id, const ImRect &bb, const ImGuiLastItemData *) {
+    seen_frame(ctx);
+    int &n = g_nseen[g_seen_cur];
+    if (!id || !g_seen || n >= SEEN_MAX) return;
+    SeenItem &s = g_seen[g_seen_cur][n++];
+    s.id = id, s.bb = bb, s.label[0] = 0;
+}
+void ImGuiTestEngineHook_ItemInfo(ImGuiContext *ctx, ImGuiID id, const char *label, ImGuiItemStatusFlags) {
+    seen_frame(ctx);
+    if (!label) return;
+    for (int i = g_nseen[g_seen_cur] - 1, k = 0; i >= 0 && k < 8; i--, k++) {   // its ItemAdd came just before
+        if (g_seen[g_seen_cur][i].id != id) continue;
+        snprintf(g_seen[g_seen_cur][i].label, sizeof g_seen[g_seen_cur][i].label, "%s", label);
+        return;
+    }
+}
+void ImGuiTestEngineHook_Log(ImGuiContext *, const char *, ...) {}
+const char *ImGuiTestEngine_FindItemDebugLabel(ImGuiContext *, ImGuiID id) {
+    const int last = g_seen_cur ^ 1;
+    for (int i = 0; i < g_nseen[last]; i++) if (g_seen[last][i].id == id) return g_seen[last][i].label;
+    return NULL;
+}
+#endif
+
+// The label as shown: up to "##" (ImGui's id suffix), trimmed.
+static void seen_shown(const char *label, char *out, size_t n) {
+    const char *h = strstr(label, "##");
+    size_t len = h ? (size_t)(h - label) : strlen(label);
+    while (len && label[len - 1] == ' ') len--;
+    snprintf(out, n, "%.*s", (int)len, label);
+}
+
+// The last whole frame's item shown as `want` (the n-th such from the top, 1 first), or NULL.
+static const SeenItem *seen_find(const char *want, int nth) {
+    const int last = g_seen_cur ^ 1;
+    static const SeenItem *hit[SEEN_MAX];   // every match, so "@n" counts from the top of all of them
+    int nh = 0;
+    for (int pass = 0; pass < 2 && !nh; pass++) {   // the exact text first, then ignoring case
+        for (int i = 0; i < g_nseen[last]; i++) {
+            char shown[96];
+            seen_shown(g_seen[last][i].label, shown, sizeof shown);
+            if (!shown[0]) continue;
+            if (pass ? !strcasecmp(shown, want) : !strcmp(shown, want)) hit[nh++] = &g_seen[last][i];
+        }
+    }
+    std::sort(hit, hit + nh, [](const SeenItem *a, const SeenItem *b) {
+        return a->bb.Min.y != b->bb.Min.y ? a->bb.Min.y < b->bb.Min.y : a->bb.Min.x < b->bb.Min.x; });
+    return nth >= 1 && nth <= nh ? hit[nth - 1] : NULL;
+}
+
+static const SeenItem *seen_by_id(ImGuiID id) {
+    const int last = g_seen_cur ^ 1;
+    for (int i = 0; i < g_nseen[last]; i++) if (g_seen[last][i].id == id) return &g_seen[last][i];
+    return NULL;
+}
+
+static struct {
+    PlanCmd *cmd;   // PLAN_MAX lines, allocated by plan_parse
+    int n, pc, steps, step, cals;   // cals: calibrations so far in this step
+    int first, total;               // the box and the log number the steps first.. of total (count line)
+    uint64_t start, resume;         // the frame the plan starts; the frame it may go on
+    int done, block;                // block: the plan waits for a calibration or a Clear and its write
+    uint64_t world_ns;              // world: when the world was first seen; 0 not yet
+    uint64_t script_ns;             // scriptdone: when the input script was first seen done; 0 not yet
+    uint64_t wait_ns;               // when the line the plan waits on began (world, scriptdone, plug, a block); 0 none
+    char shot_label[48];            // shot: the label of the picture this frame takes
+    char name[48], what[160];
+    char title[64];                 // title: the box's title; empty = "Test"
+    char show[8][40];               // show: settings whose live values the box lists ("config: key=value ...")
+    int nshow;
+    int boxscale;                   // boxscale N: the step box at N % (0 = 100): a 1440p window on a 4K screen reads small
+    int runpct;                     // runpct N: stored N + 1 (0 = none): % of a longer run done when this boot started
+    int nomenu;                     // nomenu: steps leave the menu as it is
+    int ftries;                     // focus: tabs tried for the row so far; 0 idle
+    int pad_input;                  // the plan has button / padpress / click lines: the (fake) pad drives the menu
+    int padpress;                   // the plan has padpress lines: ImGui's item hooks run (seen_frame) until it ends
+    int stay;                       // stay: the game keeps running after the last line (a person plays on)
+    int btn_bit;                    // button / padpress: the fake pad button held now
+    int btn_bit2;                   // button A+B: the second button held with it (0 none, else bit + 1)
+    uint64_t btn_up;                // ... released at this frame
+    int pp_phase, pp_taps, pp_dir, pp_same; // padpress: 0 idle, 1 steering, 2 pressed; D-pad taps; last tap; taps the
+    ImGuiID pp_last_nav;                    // cursor didn't move; the item under the cursor before the last tap
+    uint64_t pp_start;
+    int ck_phase;                   // click: 0 idle, 1 move there, 2 button down, 3 button up, 4 done (the input step
+    float ck_x, ck_y;               // of menu_overlay_frame advances 1..3, one a frame); where
+} g_plan;
+
+// the tabs' names in the plan's "tab <name>" line and its log lines
+static const char *const kTabIds[TAB_COUNT] = {"display", "graphics", "game", "sound", "controls", "advanced", "mods",
+                                               "cheats"};
+
+// A plan's wait in seconds: a plain number from 0 to a day, or -1.
+static double plan_secs(const char *s) {
+    char *end;
+    double v = strtod(s, &end);
+    return end != s && !*end && v >= 0 && v <= 86400 ? v : -1;
+}
+
+static void plan_parse(void) {
+    if (!test_key_set("XCX_MENU_TEST_CAL")) return;
+    const char *path = test_key("XCX_MENU_TEST_CAL");
+    g_plan.cmd = (PlanCmd *)calloc(PLAN_MAX, sizeof *g_plan.cmd);
+    g_seen = (SeenItem (*)[SEEN_MAX])calloc(2, sizeof *g_seen);
+    if (!g_plan.cmd || !g_seen) {
+        rt_log("menu: test hook: no memory for the plan; the game quits");
+        test_hooks_request_quit();
+        return;
+    }
+    FILE *f = fopen(path, "r");
+    if (!f) {   // a run that waits for the plan's end would only time out
+        rt_log("menu: test hook: cannot open XCX_MENU_TEST_CAL %s; the game quits", path);
+        test_hooks_request_quit();
+        return;
+    }
+    char line[513];   // 510 characters and a line end (CR LF) and the end of the string
+    for (int ln = 1; fgets(line, sizeof line, f); ln++) {
+        if (!strchr(line, '\n') && !feof(f)) {   // longer than the buffer: the line is left out whole, never split
+            for (int ch; (ch = fgetc(f)) != EOF && ch != '\n';) {}
+            rt_log("menu: test hook: plan line %d is longer than %d characters; left out", ln, (int)sizeof line - 3);
+            continue;
+        }
+        if (ln == 1 && !memcmp(line, "\xEF\xBB\xBF", 3)) memmove(line, line + 3, strlen(line + 3) + 1);   // UTF-8 BOM
+        // a comment: '#' first on the line, or a " # " (a '#' with blanks on both sides), so ids such as ##reset and
+        // KEY#cell stay whole
+        char *first = line + strspn(line, " \t");
+        for (char *h = first; *h; h++) {
+            if (*h != '#') continue;
+            if (h == first || ((h[-1] == ' ' || h[-1] == '\t') && (!h[1] || strchr(" \t\r\n", h[1])))) {
+                *h = 0;
+                break;
+            }
+        }
+        size_t len = strcspn(line, "\r\n");
+        while (len && (line[len - 1] == ' ' || line[len - 1] == '\t')) len--;
+        line[len] = 0;
+        char op[24], dir[16];
+        int off = 0;
+        if (sscanf(line, "%23s %n", op, &off) < 1) continue;
+        const char *rest = line + off;
+        PlanCmd c = {};
+        int v[4];
+        if (strlen(rest) >= sizeof c.text) {
+            rt_log("menu: test hook: plan line %d: %s takes at most %d characters; left out", ln, op,
+                   (int)sizeof c.text - 1);
+            continue;
+        }
+        snprintf(c.text, sizeof c.text, "%s", rest);
+        if (!strcmp(op, "step") && *rest) c.op = 's', g_plan.steps++;
+        else if (!strcmp(op, "set") && strchr(rest, '=')) {   // KEY=value, spaces around either taken off
+            c.op = 'k';
+            char key[96], *eq = strchr(c.text, '=');
+            size_t kl = (size_t)(eq - c.text);
+            while (kl && c.text[kl - 1] == ' ') kl--;
+            if (!kl || (kl == 4 && !strncasecmp(c.text, "XCX_", 4))) {
+                rt_log("menu: test hook: plan line %d: set has no key; left out", ln);
+                continue;
+            }
+            const char *val = eq + 1;
+            while (*val == ' ') val++;
+            snprintf(key, sizeof key, "%.*s", (int)kl, c.text);
+            char tmp[sizeof c.text];
+            snprintf(tmp, sizeof tmp, "%s=%s", key, val);
+            snprintf(c.text, sizeof c.text, "%s", tmp);
+        } else if (!strcmp(op, "pad") && sscanf(rest, "%d %d %d %d", &v[0], &v[1], &v[2], &v[3]) == 4) {
+            c.op = 'p';
+            for (int i = 0; i < 4; i++) c.ax[i] = (int16_t)(v[i] < -32768 ? -32768 : v[i] > 32767 ? 32767 : v[i]);
+        } else if (!strcmp(op, "wobble") && sscanf(rest, "%d %d", &v[0], &v[1]) == 2 && v[0] >= 0 && v[0] <= 3 &&
+                   v[1] >= 0 && v[1] <= 32767) {
+            c.op = 'w', c.ax[0] = (int16_t)v[0], c.ax[1] = (int16_t)v[1];
+        } else if (!strcmp(op, "cal")) c.op = 'c', c.ax[0] = !strcmp(rest, "nowait");
+        else if (!strcmp(op, "calwait")) c.op = 'C';
+        else if (!strcmp(op, "clear")) c.op = 'l';
+        else if (!strcmp(op, "unplug")) c.op = 'u';
+        else if (!strcmp(op, "plug")) c.op = 'g';
+        else if (!strcmp(op, "world") && plan_secs(rest) >= 0) c.op = 'W';
+        else if (!strcmp(op, "scriptdone") && plan_secs(rest) >= 0) c.op = 'S';
+        else if (!strcmp(op, "close")) c.op = 'x';
+        else if (!strcmp(op, "wait") && atoi(rest) > 0) c.op = 'z';
+        else if (!strcmp(op, "probe") && *rest) c.op = 'r';
+        else if (!strcmp(op, "shot") && *rest) c.op = 'h';
+        else if (!strcmp(op, "hideui") && *rest) c.op = 'Z';
+        else if (!strcmp(op, "tab") && *rest) c.op = 'T';
+        else if (!strcmp(op, "focus") && *rest) c.op = 'F';
+        else if (!strcmp(op, "button") && *rest) c.op = 'B', g_plan.pad_input = 1;
+        else if (!strcmp(op, "padpress") && *rest) c.op = 'P', g_plan.pad_input = 1, g_plan.padpress = 1;
+        else if (!strcmp(op, "click") && sscanf(rest, "%*s %15s", dir) == 1 && (!strcmp(dir, "left") || !strcmp(dir, "right")))
+            c.op = 'q', g_plan.pad_input = 1;
+        else if (!strcmp(op, "stay")) { g_plan.stay = 1; continue; }   // no command: a flag for the whole plan
+        else if (!strcmp(op, "title") && *rest) { snprintf(g_plan.title, sizeof g_plan.title, "%s", rest); continue; }
+        else if (!strcmp(op, "nomenu")) { g_plan.nomenu = 1; continue; }
+        else if (!strcmp(op, "runpct") && atoi(rest) >= 0 && atoi(rest) <= 100) { g_plan.runpct = atoi(rest) + 1; continue; }
+        else if (!strcmp(op, "boxscale") && atoi(rest) >= 50 && atoi(rest) <= 300) { g_plan.boxscale = atoi(rest); continue; }
+        else if (!strcmp(op, "show") && *rest) {
+            // show KEY [KEY...]: the box's config line, read live each frame, so a "set" shows at once
+            char tmp[256];
+            snprintf(tmp, sizeof tmp, "%s", rest);
+            for (char *k = strtok(tmp, " "); k; k = strtok(NULL, " ")) {
+                if (g_plan.nshow == 8 || strlen(k) >= sizeof g_plan.show[0]) {
+                    rt_log("menu: test hook: show %s left out (8 keys of under %d characters)", k,
+                           (int)sizeof g_plan.show[0]);
+                    continue;
+                }
+                snprintf(g_plan.show[g_plan.nshow++], sizeof g_plan.show[0], "%s", k);
+            }
+            continue;
+        } else if (!strcmp(op, "count") && sscanf(rest, "%d %d", &v[0], &v[1]) == 2) {
+            g_plan.first = v[0], g_plan.total = v[1];
+            continue;
+        } else if ((c.run = test_plan_find(op))) c.op = 'e';   // a line another file added (test_plan_op)
+        else { rt_log("menu: test hook: plan line not understood (line %d): %s", ln, line); continue; }
+        if (g_plan.n == PLAN_MAX) {   // only lines that add a command count (stay, title, show... still apply)
+            rt_log("menu: test hook: the plan has more than %d command lines; line %d left out", PLAN_MAX, ln);
+            continue;
+        }
+        g_plan.cmd[g_plan.n++] = c;
+    }
+    fclose(f);
+    const char *at = test_key("XCX_MENU_TEST_CAL_AT");
+    long long a = at ? atoll(at) : 0;
+    g_plan.start = a > 0 ? (uint64_t)a : 600;
+    if (g_plan.first < 1 || g_plan.total < g_plan.first + g_plan.steps - 1) g_plan.first = 1, g_plan.total = g_plan.steps;
+    rt_log("menu: test hook: plan %s: %d steps, %d lines, from frame %llu", path, g_plan.steps, g_plan.n,
+           (unsigned long long)g_plan.start);
+}
+
+static bool plan_running(void) { return g_plan.n && !g_plan.done; }
+static bool plan_in_step(void) { return g_plan.n && g_plan.step; }
+// The menu takes the (fake) pad's input: no plan, a plan that presses buttons itself, or a finished one (which hands
+// the menu back, e.g. to a person who plays on after "stay").
+static bool plan_takes_pad(void) { return !g_plan.n || g_plan.pad_input || g_plan.done; }
+
+static int plan_num(void) { return g_plan.first + g_plan.step - 1; }
+
+static void plan_step_done(void) {
+    if (!g_plan.step) return;
+    rt_log("menu: test step %d/%d %s: done: stick_center_l=%s stick_center_r=%s", plan_num(), g_plan.total,
+           g_plan.name, cfg_is_set("XCX_STICK_CENTER_L") ? cfg_value("XCX_STICK_CENTER_L") : "none",
+           cfg_is_set("XCX_STICK_CENTER_R") ? cfg_value("XCX_STICK_CENTER_R") : "none");
+}
+
+static void plan_calibrate(uint64_t frame) {
+    g_plan.cals++;
+    rt_log("menu: test hook: frame %llu: Calibrate on the Controls tab", (unsigned long long)frame);
+    g_tab_request = TAB_CONTROLS;
+    if (!g_open.load()) set_open(1);
+    // what the Calibrate button does (stick_rows)
+    g_cal.state = CAL_WAIT;
+    g_cal.start = plat_now_ns();
+    g_cal.note_until = 0;
+    g_test.cal_running = 1;
+}
+
+// The plan's "button" names (Switch names, as XCX_INPUT_SCRIPT has them); -1 unknown.
+static int plan_button_bit(const char *name) {
+    static const struct { const char *name; int bit; } names[] = {
+        {"A", B_A}, {"B", B_B}, {"X", B_X}, {"Y", B_Y}, {"LCLICK", B_STICK_L}, {"RCLICK", B_STICK_R}, {"L", B_L},
+        {"R", B_R}, {"ZL", B_ZL}, {"ZR", B_ZR}, {"PLUS", B_PLUS}, {"MINUS", B_MINUS}, {"LEFT", B_LEFT}, {"UP", B_UP},
+        {"RIGHT", B_RIGHT}, {"DOWN", B_DOWN},
+    };
+    for (const auto &n : names) if (!strcasecmp(n.name, name)) return n.bit;
+    return -1;
+}
+
+// A Switch button down on the fake pad until frame `up`.
+static int plan_hold(int bit, uint64_t up) {
+    if (!input_fake_pad_button(bit, 1)) return 0;
+    g_plan.btn_bit = bit;
+    g_plan.btn_up = up;
+    return 1;
+}
+
+// padpress <label>[ @n]: the way a player with a controller presses a button of our menu. The item shown as <label>
+// (the n-th from the top when several are, e.g. a Turn off per mod row) is found among the last frame's items; the
+// D-pad on the fake pad moves the cursor towards it, one tap at a time (along the axis it is further off, the other
+// one when the cursor stops moving), and once the cursor is on it, A. 1 when done (pressed, not found in 40 s, or 200
+// taps without reaching it, each logged); 0 to come back.
+static int plan_padpress(uint64_t frame, const char *text) {
+    char want[160];
+    int nth = 1;
+    snprintf(want, sizeof want, "%s", text);
+    char *at = strrchr(want, '@');   // " @<digits>" at the end only: a label may hold an @
+    if (at && at > want && at[-1] == ' ' && at[1] && strspn(at + 1, "0123456789") == strlen(at + 1))
+        nth = atoi(at + 1), at[-1] = 0;
+    ImGuiContext *g = ImGui::GetCurrentContext();
+    // pressed already: the button may have closed the menu itself (Continue does)
+    if (g_plan.pp_phase != 2 && !g_open.load()) {   // the items of the last open frame are stale, and an A would
+        rt_log("menu: test padpress %s: not pressed: the menu is closed", text);   // reach the game
+        g_plan.pp_phase = 0;
+        return 1;
+    }
+    if (g_plan.pp_phase == 0) {
+        g_plan.pp_phase = 1, g_plan.pp_taps = 0, g_plan.pp_same = 0, g_plan.pp_dir = -1, g_plan.pp_last_nav = 0;
+        g_plan.pp_start = frame;
+    }
+    if (g_plan.pp_phase == 2) {
+        rt_log("menu: test padpress %s: pressed (A on the fake pad) after %d D-pad taps", text, g_plan.pp_taps);
+        g_plan.pp_phase = 0;
+        g_plan.resume = frame + 10;
+        return 1;
+    }
+    const SeenItem *t = g ? seen_find(want, nth) : NULL;
+    if (!t && g && g_plan.pp_taps < 200 && frame - g_plan.pp_start > 20) {
+        // not drawn yet (scrolled out of view: ImGui labels only what it draws): the cursor goes on down the page as a
+        // player's would, which scrolls it; at the bottom (the cursor stops moving), back up
+        ImGuiID nav = g->NavId;
+        g_plan.pp_same = nav && nav == g_plan.pp_last_nav ? g_plan.pp_same + 1 : 0;
+        if (g_plan.pp_same >= 3) g_plan.pp_dir = g_plan.pp_dir == B_UP ? B_DOWN : B_UP, g_plan.pp_same = 0;
+        int dir = g_plan.pp_dir == B_UP ? B_UP : B_DOWN;
+        g_plan.pp_last_nav = nav;
+        if (plan_hold(dir, frame + 3)) {
+            g_plan.pp_taps++, g_plan.pp_dir = dir;
+            g_plan.resume = frame + 9;
+            return 0;
+        }
+    }
+    if (!t) {
+        if (g_plan.pp_taps >= 200 || frame - g_plan.pp_start > 2400) {
+            rt_log("menu: test padpress %s: not found (no item shown with that label); shown:", text);
+            const int last = g_seen_cur ^ 1;
+            char line[512] = "";
+            for (int i = 0, k = 0; i < g_nseen[last] && k < 120; i++) {
+                char shown[96];
+                seen_shown(g_seen[last][i].label, shown, sizeof shown);
+                if (!shown[0]) continue;
+                k++;
+                if (strlen(line) + strlen(shown) + 4 > sizeof line) { rt_log("menu: test padpress   %s", line); line[0] = 0; }
+                snprintf(line + strlen(line), sizeof line - strlen(line), "%s'%s'", line[0] ? ", " : "", shown);
+            }
+            if (line[0]) rt_log("menu: test padpress   %s", line);
+            g_plan.pp_phase = 0;
+            return 1;
+        }
+        g_plan.resume = frame + 5;
+        return 0;
+    }
+    ImGuiID nav = g->NavId;
+    if (nav == t->id) {
+        if (!plan_hold(B_A, frame + 4)) {
+            rt_log("menu: test padpress %s: no fake pad (XCX_FAKE_PAD=1)", text);
+            g_plan.pp_phase = 0;
+            return 1;
+        }
+        if (g->NavCursorVisible) g_plan.pp_phase = 2;   // with the cursor hidden, the first A only shows it
+        g_plan.resume = frame + 12;
+        return 0;
+    }
+    if (g_plan.pp_taps >= 200) {
+        const SeenItem *n = seen_by_id(nav);
+        rt_log("menu: test padpress %s: not reached in 200 D-pad taps (the cursor is on '%s')", text, n ? n->label : "?");
+        g_plan.pp_phase = 0;
+        return 1;
+    }
+    const SeenItem *n = nav ? seen_by_id(nav) : NULL;
+    int dir = B_DOWN;   // no cursor yet: the first tap shows it
+    if (n && g->NavCursorVisible) {
+        g_plan.pp_same = nav == g_plan.pp_last_nav ? g_plan.pp_same + 1 : 0;
+        ImVec2 a = n->bb.GetCenter(), b = t->bb.GetCenter();
+        float dy = b.y - a.y, dx = b.x - a.x;
+        int vertical = fabsf(dy) > (n->bb.GetHeight() + t->bb.GetHeight()) * 0.25f;
+        if (g_plan.pp_same >= 2 && g_plan.pp_same % 4 >= 2) vertical = !vertical;   // stuck that way: try the other axis
+        dir = vertical ? (dy > 0 ? B_DOWN : B_UP) : (dx > 0 ? B_RIGHT : B_LEFT);
+    }
+    g_plan.pp_last_nav = nav;
+    if (!plan_hold(dir, frame + 3)) {
+        rt_log("menu: test padpress %s: no fake pad (XCX_FAKE_PAD=1)", text);
+        g_plan.pp_phase = 0;
+        return 1;
+    }
+    g_plan.pp_taps++, g_plan.pp_dir = dir;
+    g_plan.resume = frame + 9;
+    return 0;
+}
+
+// Once per presented frame, behind TEST_HOOKS_ON(): runs the plan's lines until one has to wait (a new step's box,
+// the pad settling, a calibration and its write to xcx.ini, the world, a wait, a picture).
+static void plan_frame(uint64_t frame) {
+    if (!plan_running()) return;
+    if (g_plan.btn_up && frame >= g_plan.btn_up) {   // button / padpress: let go of the fake pad button
+        static int logged;
+        if (logged < 12) {   // the first few: what the game read while it was held (the whole path, for a broken one)
+            uint64_t b = 0;
+            int32_t lx, ly;
+            int have = input_pad_read(&b, &lx, &ly);
+            ImGuiContext *ctx = ImGui::GetCurrentContext();
+            rt_log("menu: test hook: fake pad button %d held: pad %d reads buttons 0x%llx; cursor 0x%08x%s", g_plan.btn_bit,
+                   have, (unsigned long long)b, ctx ? ctx->NavId : 0, ctx && ctx->NavCursorVisible ? " (shown)" : "");
+            logged++;
+        }
+        input_fake_pad_button(g_plan.btn_bit, 0);
+        if (g_plan.btn_bit2) input_fake_pad_button(g_plan.btn_bit2 - 1, 0), g_plan.btn_bit2 = 0;
+        g_plan.btn_up = 0;
+    }
+    if (g_plan.padpress)   // the items padpress finds; set from the plan's first frame, so the look-up has a whole frame
+        if (ImGuiContext *ctx = ImGui::GetCurrentContext()) ctx->TestEngineHookItems = true;
+    if (frame < g_plan.start || frame < g_plan.resume || g_text.load() || g_plan.shot_label[0]) return;
+    if (g_plan.block) {   // a calibration (or a Clear) the plan waits for, and its write to xcx.ini
+        if (!g_plan.wait_ns) g_plan.wait_ns = plat_now_ns();
+        bool stuck = plat_now_ns() - g_plan.wait_ns > PLAN_WAIT_NS;
+        if ((g_test.cal_running || g_test.cal_shot || g_save_pending) && !stuck) return;
+        if (stuck) rt_log("menu: test hook: plan stuck at line %d: no calibration or settings write ended in %d s; going on",
+                          g_plan.pc, (int)(PLAN_WAIT_NS / 1000000000ull));
+        g_plan.block = 0, g_plan.wait_ns = 0;
+    }
+    while (g_plan.pc < g_plan.n) {
+        const PlanCmd &c = g_plan.cmd[g_plan.pc++];
+        switch (c.op) {
+        case 's': {
+            plan_step_done();
+            g_plan.step++;
+            g_plan.cals = 0;
+            int nl = (int)strcspn(c.text, " ");
+            snprintf(g_plan.name, sizeof g_plan.name, "%.*s", nl, c.text);
+            for (char *p = g_plan.name; *p; p++) if (strchr("/\\:*?\"<>|", *p)) *p = '_';   // the pictures' file names
+            snprintf(g_plan.what, sizeof g_plan.what, "%s", c.text[nl] ? c.text + nl + 1 : "");
+            rt_log("menu: test step %d/%d %s: %s", plan_num(), g_plan.total, g_plan.name, g_plan.what);
+            if (!g_plan.nomenu) {
+                g_tab_request = TAB_CONTROLS;   // the step box and the stick rows from its start
+                if (!g_open.load()) set_open(1);
+            }
+            g_plan.resume = frame + 15;   // the box shows the new step before anything changes (it stays up all step)
+            return;
+        }
+        case 'k': {
+            const char *eq = strchr(c.text, '=');
+            char key[104], bare[104];   // the parse keeps keys up to 95 characters (plan_parse), XCX_ added here
+            snprintf(key, sizeof key, "%s%.*s", strncmp(c.text, "XCX_", 4) ? "XCX_" : "", (int)(eq - c.text), c.text);
+            for (char *p = key; *p; p++) *p = (char)toupper((unsigned char)*p);
+            snprintf(bare, sizeof bare, "%s", key + 4);   // cfg_reset takes keys without XCX_
+            if (!strcmp(eq + 1, "-")) {
+                const char *k = bare;
+                if (cfg_is_set(key)) cfg_reset(&k, 1);
+            } else {
+                cfg_set(key, eq + 1);
+            }
+            rt_log("menu: test step %d/%d: %s=%s", plan_num(), g_plan.total, key, eq + 1);
+            break;
+        }
+        case 'p': case 'w': case 'u': case 'g':
+            if (!input_fake_pad_on()) {
+                rt_log("menu: test hook: plan line %d: no fake pad (XCX_FAKE_PAD=1 failed or is not set): nothing moved",
+                       g_plan.pc);
+                break;
+            }
+            if (c.op == 'g') {   // plugged back in: the pad is opened at the next rescan; the plan goes on once it reads
+                uint64_t now = plat_now_ns();
+                if (!g_plan.wait_ns) g_plan.wait_ns = now, input_fake_pad_plug(1);
+                uint64_t b = 0;
+                int32_t lx, ly;
+                if (!input_pad_read(&b, &lx, &ly) && now - g_plan.wait_ns < PLAN_WAIT_NS) { g_plan.pc--; return; }
+                if (now - g_plan.wait_ns >= PLAN_WAIT_NS) rt_log("menu: test hook: plug: no pad read in %d s; going on",
+                                                                 (int)(PLAN_WAIT_NS / 1000000000ull));
+                g_plan.wait_ns = 0;
+                break;
+            }
+            if (c.op == 'p') input_fake_pad_set(c.ax);
+            else if (c.op == 'w') input_fake_pad_wobble(c.ax[0], c.ax[1]);
+            else input_fake_pad_plug(0);
+            g_plan.resume = frame + 2;   // fake_apply sets it in the next read (pad_physical); 2 frames is plenty
+            return;
+        case 'c':
+            plan_calibrate(frame);
+            if (!c.ax[0]) g_plan.block = 1;
+            return;
+        case 'C':
+            g_plan.block = 1;
+            return;
+        case 'l': {   // what the Clear stick calibration button does (stick_rows)
+            static const char *const keys[] = {"STICK_CENTER_L", "STICK_CENTER_R"};
+            rt_log("menu: test hook: frame %llu: Clear stick calibration", (unsigned long long)frame);
+            cfg_reset(keys, 2);
+            opt_save_soon();
+            g_save_pending = 1;
+            g_plan.block = 1;
+            return;
+        }
+        case 'W': {   // world <s>: <s> seconds after the save started loading (test_world_loaded)
+            uint64_t now = plat_now_ns();
+            if (!g_plan.wait_ns) g_plan.wait_ns = now;
+            if (!test_world_loaded()) {
+                if (now - g_plan.wait_ns < PLAN_LOAD_NS) { g_plan.pc--; return; }
+                rt_log("menu: test hook: plan line %d: no save started loading in %d s; going on", g_plan.pc,
+                       (int)(PLAN_LOAD_NS / 1000000000ull));
+                g_plan.wait_ns = 0;
+                break;
+            }
+            if (!g_plan.world_ns) g_plan.world_ns = now;
+            if (now - g_plan.world_ns < (uint64_t)(plan_secs(c.text) * 1e9)) { g_plan.pc--; return; }
+            rt_log("menu: test hook: frame %llu: in the world %s s", (unsigned long long)frame, c.text);
+            g_plan.wait_ns = 0;
+            break;
+        }
+        case 'S': {
+            uint64_t now = plat_now_ns();
+            if (!g_plan.wait_ns) g_plan.wait_ns = now;
+            if (!input_script_done()) {
+                if (now - g_plan.wait_ns < PLAN_LOAD_NS) { g_plan.pc--; return; }
+                rt_log("menu: test hook: plan line %d: the input script did not end in %d s; going on", g_plan.pc,
+                       (int)(PLAN_LOAD_NS / 1000000000ull));
+                g_plan.wait_ns = 0;
+                break;
+            }
+            if (!g_plan.script_ns) g_plan.script_ns = now;
+            if (now - g_plan.script_ns < (uint64_t)(plan_secs(c.text) * 1e9)) { g_plan.pc--; return; }
+            rt_log("menu: test hook: frame %llu: input script done %s s ago", (unsigned long long)frame, c.text);
+            g_plan.wait_ns = 0;
+            break;
+        }
+        case 'x':
+            if (g_open.load()) set_open(0);
+            g_plan.resume = frame + 2;
+            return;
+        case 'z':
+            g_plan.resume = frame + (uint64_t)atoi(c.text);
+            return;
+        case 'r': {
+            int16_t raw[4];
+            int32_t sh[4];
+            int ok = input_pad_sticks(raw, sh);
+            rt_log("menu: test probe %s: pad %d raw %d,%d,%d,%d shaped %d,%d,%d,%d", c.text, ok, raw[0], raw[1], raw[2],
+                   raw[3], sh[0], sh[1], sh[2], sh[3]);
+            break;
+        }
+        case 'h':   // the label is part of a file name: characters no file system takes become _
+            snprintf(g_plan.shot_label, sizeof g_plan.shot_label, "%s", c.text);
+            for (char *p = g_plan.shot_label; *p; p++) if (strchr("/\\:*?\"<>| ", *p)) *p = '_';
+            return;
+        case 'Z':   // hideui on|off: from the frames recorded after this one, so the plan waits for them (a "shot"
+                    // right after would show the frame already drawn)
+            test_hooks_set_hide_ui(!strcmp(c.text, "on"));
+            g_plan.resume = frame + 3;
+            return;
+        case 'e': {   // a line another file handles: 0 go on, n > 0 go on in n frames, < 0 this line again next frame
+            int r = c.run(c.text, frame);
+            if (r == 0) break;
+            if (r < 0) g_plan.pc--;
+            else g_plan.resume = frame + (uint64_t)r;
+            return;
+        }
+        case 'B': {   // button <NAME>[+<NAME2>] [frames]: Switch button(s) pressed on the fake pad (default 6 frames);
+                      // with +, the second is held together with the first (R+UP: the camera zoom)
+            char nm[32] = "", nm2[16] = "";
+            int hold = 6;
+            sscanf(c.text, "%31s %d", nm, &hold);
+            if (hold < 1) hold = 1;
+            if (char *plus = strchr(nm, '+')) { snprintf(nm2, sizeof nm2, "%s", plus + 1); *plus = 0; }
+            int bit = plan_button_bit(nm), bit2 = nm2[0] ? plan_button_bit(nm2) : -1;
+            int ok = bit >= 0 && (!nm2[0] || bit2 >= 0) && plan_hold(bit, frame + (uint64_t)hold);
+            if (ok && bit2 >= 0) ok = input_fake_pad_button(bit2, 1), g_plan.btn_bit2 = bit2 + 1;
+            rt_log("menu: test step %d/%d: button %s: %s", plan_num(), g_plan.total, nm,
+                   ok ? "pressed on the fake pad" : bit < 0 ? "not a button name" : "no fake pad button gives it");
+            g_plan.resume = frame + (uint64_t)hold + 4;
+            return;
+        }
+        case 'P':   // padpress <label>[ @n]
+            if (!plan_padpress(frame, c.text)) g_plan.pc--;
+            return;
+        case 'q': {   // click <XCX_KEY> left|right
+            char key[64], dir[16] = "";
+            sscanf(c.text, "%63s %15s", key, dir);
+            if (g_plan.ck_phase == 0) {
+                if (!opt_row_arrow(key, strcmp(dir, "left") ? 1 : -1, &g_plan.ck_x, &g_plan.ck_y)) {
+                    rt_log("menu: test click %s %s: the row's arrows are not drawn", key, dir);
+                    g_plan.resume = frame + 2;
+                    return;
+                }
+                g_plan.ck_phase = 1;   // menu_overlay_frame's input step takes it from here
+            }
+            if (g_plan.ck_phase < 4) {
+                g_plan.pc--;
+                return;
+            }
+            g_plan.ck_phase = 0;
+            rt_log("menu: test click %s %s: at %.1f %.1f", key, dir, g_plan.ck_x, g_plan.ck_y);
+            g_plan.resume = frame + 4;   // the row draws its new value before the next line
+            return;
+        }
+        case 'F': {   // focus <XCX_KEY>: the cursor on that row, scrolled into view (its description shows). The open tab
+                      // first; a row it doesn't have is looked for on the next tabs in turn, so a plan written before a
+                      // row moved to another tab still finds it
+            int tabs = cfg_bool("XCX_CHEATS") ? TAB_COUNT : TAB_CHEATS;
+            if (!g_plan.ftries) {
+                g_plan.ftries = 1;
+            } else if (!opt_focus_pending()) {   // drawn: the row has the cursor
+                if (g_plan.ftries > 1)
+                    rt_log("menu: test step %d/%d: focus %s: found on the %s tab", plan_num(), g_plan.total, c.text,
+                           kTabIds[g_tab]);
+                g_plan.ftries = 0;
+                return;
+            } else if (g_plan.ftries < tabs) {
+                g_tab_request = (g_tab + 1) % tabs;
+                g_plan.ftries++;
+            } else {
+                rt_log("menu: test step %d/%d: focus %s: no tab has that row", plan_num(), g_plan.total, c.text);
+                opt_focus_key("");
+                g_plan.ftries = 0;
+                return;
+            }
+            opt_focus_key(c.text);
+            g_plan.resume = frame + 10;
+            g_plan.pc--;   // back here to see whether the row was drawn
+            return;
+        }
+        case 'T':
+            if (!strcmp(c.text, "off")) {
+                if (g_open.load()) set_open(0);
+            } else {
+                int want = -1;
+                for (int k = 0; k < TAB_COUNT; k++) if (!strcmp(c.text, kTabIds[k])) want = k;
+                if (want < 0) rt_log("menu: test hook: tab %s: no such tab; Controls instead", c.text);
+                g_tab_request = want < 0 ? TAB_CONTROLS : want;
+                if (!g_open.load()) set_open(1);
+            }
+            g_plan.resume = frame + 10;
+            return;
+        }
+    }
+    plan_step_done();
+    g_plan.done = 1;
+    if (ImGuiContext *ctx = ImGui::GetCurrentContext()) ctx->TestEngineHookItems = false;   // also with "stay"
+    opt_save_soon();   // the plan's last settings go to XCX_INI before the game quits (held without it: cfg.h)
+    g_save_pending = 1;
+}
+
+// The plan's step at the top left, over everything: "<title> <i>/<n>: <name>", what it checks, and the live values of
+// the plan's "show" settings (the config under test). Hidden with the game's UI (hideui, XCX_HIDE_UI).
+static void plan_draw(float scale) {
+    if (!plan_in_step() || test_hooks_hide_ui_on()) return;
+    char b[640];
+    const char *phase = g_test.cal_running ? " - calibrating" : g_plan.done ? " - done" : "";
+    char pct[48] = "";
+    if (g_plan.runpct) snprintf(pct, sizeof pct, " (run %d%% done at its start)", g_plan.runpct - 1);
+    int o = snprintf(b, sizeof b, "%s %d/%d%s: %s%s\n%s", g_plan.title[0] ? g_plan.title : "Test", plan_num(),
+                     g_plan.total, pct, g_plan.name, phase, g_plan.what);
+    for (int i = 0; i < g_plan.nshow && o > 0 && o < (int)sizeof b - 1; i++) {
+        char key[48];
+        snprintf(key, sizeof key, "XCX_%s", g_plan.show[i]);
+        for (char *c = key; *c; c++) *c = (char)toupper((unsigned char)*c);
+        // a key without a settings row (a test-only key) shows its raw value, or "-" when unset
+        const char *v = cfg_meta(key) ? cfg_value(key) : cfg_get(key);
+        o += snprintf(b + o, sizeof b - o, "%s%s=%s", i ? "  " : "\nconfig: ", g_plan.show[i], v && *v ? v : "-");
+    }
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    float bs = g_plan.boxscale ? g_plan.boxscale / 100.0f : 1.0f;
+    float fs = ImGui::GetFontSize() * 0.8f * bs, pad = 6 * scale * bs;
+    ImVec2 sz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b);
+    ImVec2 p(12 * scale, 12 * scale);
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x + pad * 2, p.y + sz.y + pad * 2), IM_COL32(0, 0, 0, 170), 4 * scale);
+    dl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + pad, p.y + pad), IM_COL32(140, 220, 255, 240), b);
+}
+
+// The plan's pictures, after the frame's layout: a calibration's result (menu-cal-<step>-<name>-<n>.png) and the
+// "shot" line's (menu-shot-<step>-<name>-<label>.png), into XCX_MENU_TEST_DIR. Then the quit once it ended and
+// xcx.ini is written.
+static void plan_after_frame(bool open, const char **shot) {
+    const char *dir = cfg_get("XCX_MENU_TEST_DIR");
+    if (!dir || !*dir) dir = ".";
+    if (g_test.cal_shot && !*shot && open && !g_cal.state) {
+        g_test.cal_shot = 0;
+        static char path[512];
+        snprintf(path, sizeof path, "%s/menu-cal-%d-%s-%d.png", dir, plan_num(), g_plan.name, g_plan.cals);
+        *shot = path;
+    }
+    if (g_plan.shot_label[0] && !*shot) {
+        static char path[512];
+        snprintf(path, sizeof path, "%s/menu-shot-%d-%s-%s.png", dir, plan_num(), g_plan.name, g_plan.shot_label);
+        *shot = path;
+        g_plan.shot_label[0] = 0;
+    }
+    static bool quit;
+    if (g_plan.done && !g_plan.stay && !g_save_pending && !quit) {
+        if (cfg_saves_held()) rt_log("menu: test hook: the plan ended; no XCX_INI, so no settings file was written; "
+                                     "the game quits");
+        else if (cfg_last_save_ok()) rt_log("menu: test hook: the plan ended and XCX_INI was written; the game quits");
+        else rt_log("menu: test hook: the plan ended, but XCX_INI could not be written; the game quits");
+        quit = true;
+        test_hooks_request_quit();
+    }
+}
+
 static void perf_draw(const MenuTarget *t, float scale) {
+    if (TEST_HOOKS_ON()) plan_draw(scale);
     if (g_perf_mode == 2) return perf_full_draw(t, scale);
     float w = (float)t->width;
     if (!g_perf_mode || !g_perf_text[0]) return;
@@ -1220,14 +2938,48 @@ static void perf_draw(const MenuTarget *t, float scale) {
     dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 255, 255, 235), g_perf_text);
 }
 
+// While the shader seed is prepared in the background (gfx_shader_prepare_start): a small line in the top
+// left corner, so a player who sees objects appear late knows why and that it ends. Nothing once it is done.
+static bool prep_active(int *pct) {
+    int64_t done = 0, total = 0;
+    if (!gfx_shader_prepare_progress(&done, &total)) return false;
+    *pct = total > 0 ? (int)(done * 100 / total) : 0;
+    return true;
+}
+
+static void prep_draw(float scale, int pct) {   // pct < 0: not running
+    if (pct < 0) return;
+    char b[160];
+    snprintf(b, sizeof b, menu_text(UI_MENU_OV_SHADER_PREPARE), pct > 99 ? 99 : pct);
+    ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
+    float fs = ImGui::GetFontSize() * 0.8f, pad = 5 * scale;
+    ImVec2 sz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b);
+    ImVec2 p(12 * scale, 12 * scale);
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x + pad * 2, p.y + sz.y + pad * 2), IM_COL32(0, 0, 0, 130), 4 * scale);
+    dl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 255, 255, 210), b);
+}
+
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {
     *shot = NULL;
     if (!g_test.parsed) test_parse();
     if (g_test.next_set < g_test.n_sets && frame >= g_test.sets[g_test.next_set].frame) test_apply_sets(frame);
+    if (g_test.report_at && frame >= g_test.report_at) {   // XCX_BUG_REPORT_TEST: the button's action, no folder opened
+        rt_log("menu: test hook: frame %llu: bug report%s", (unsigned long long)frame,
+               g_test.report_save ? " with the save" : "");
+        g_test.report_at = 0;
+        g_report_focus = 5;
+        report_start(g_test.report_save, false);
+    }
     if (g_perf_save.exchange(0)) cfg_save();
     perf_tick(plat_now_ns(), t);
     bool open = g_open.load(std::memory_order_relaxed);
+    if (TEST_HOOKS_ON()) plan_frame(frame);
     bool text = g_text.load(std::memory_order_acquire);
+    int prep_pct = -1;
+    if (!prep_active(&prep_pct)) prep_pct = -1;
+    registered_route(open,text);
+
+    if(!open || text || g_failed_flag())mod_ui_interaction(0);
     if (!open && !text) {
         if (g_save_pending) g_save_pending = opt_save_tick(1);   // closed: the last change goes to xcx.ini now
         if (g_test.at && !g_test.opened && frame >= g_test.at) {
@@ -1236,12 +2988,15 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = 0;
             set_open(1);
             open = true;
-        } else if (!g_perf_mode) {
+        } else if (!g_perf_mode && prep_pct < 0 && !(TEST_HOOKS_ON() && plan_in_step())) {
+            // nothing to show (no overlay, no preparation progress, no test plan box): the overlay alone costs nothing
+            if (TEST_HOOKS_ON()) plan_after_frame(false, shot);   // a plan's pictures and quit, also before any step
             return 0;
         }
     }
     if (g_failed_flag()) {
         set_open(0);
+        if (TEST_HOOKS_ON()) plan_after_frame(false, shot);
         return 0;
     }
     uint64_t t0 = plat_now_ns();
@@ -1250,6 +3005,8 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (!vk_up(t) || (g_font_scale != scale && !fonts_up(scale))) {
         rt_log("menu: Dear ImGui Vulkan back end set-up failed; the menu stays closed");
         g_failed.store(1);
+        mod_menu_support(-1);mod_menu_invalidate();
+        mod_ui_interaction(0);
         set_open(0);
         return 0;
     }
@@ -1264,6 +3021,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (reset) {
         io.ClearInputKeys();
         io.ClearInputMouse();
+        if (text) ImGui::ClearActiveID();   // a new request must load its own initial text
         g_last_ns = 0;
         g_focus_page = g_tab_request >= 0 ? g_tab_request : g_tab;   // opening: the first row has the cursor
         if (GImGui->OpenPopupStack.Size) ImGui::ClosePopupToLevel(0, false);   // a confirmation left open on closing
@@ -1279,10 +3037,22 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         drain_events(io);
         pad = text_pad(reset);
         if (int a = text_test(io)) pad = a;
-    } else if (g_test.page < 0) {
-        drain_events(io);
+    } else if (g_test.page < 0 && (!TEST_HOOKS_ON() || plan_takes_pad())) {
+        if (TEST_HOOKS_ON() && input_fake_pad_on()) {   // XCX_FAKE_PAD: only the fake pad and the plan's click,
+            plat_mutex_lock(&ev_lock);                  // never the real keyboard and mouse of a background window
+            ev_n = 0;
+            plat_mutex_unlock(&ev_lock);
+        } else {
+            drain_events(io);
+        }
         pad_events(io, reset);
-    } else {   // the test hook's pages: the user's input in a background test window must not change settings
+        if (TEST_HOOKS_ON() && g_plan.ck_phase >= 1 && g_plan.ck_phase <= 3) {   // the plan's click, a step a frame
+            if (g_plan.ck_phase == 1) io.AddMousePosEvent(g_plan.ck_x, g_plan.ck_y);
+            else io.AddMouseButtonEvent(ImGuiMouseButton_Left, g_plan.ck_phase == 2);
+            g_plan.ck_phase++;
+        }
+    } else {   // the test hook's pages and a running plan: the user's input in a background test window must not
+               // change settings
         plat_mutex_lock(&ev_lock);
         ev_n = 0;
         plat_mutex_unlock(&ev_lock);
@@ -1302,10 +3072,13 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             }
         }
         plat_mutex_unlock(&text_lock);
+    } else if (open && g_quit.load()) {
+        layout_quit(t->width, t->height);
     } else if (open) {
         layout_menu(t->width, t->height, scale);
     }
     perf_draw(t, scale);
+    prep_draw(scale, prep_pct);
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);
     g_cost_ns += plat_now_ns() - t0;
@@ -1321,6 +3094,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = g_test.page;
         }
     }
+    if (TEST_HOOKS_ON()) plan_after_frame(open, shot);
     return ImGui::GetDrawData()->TotalVtxCount > 0;
 }
 

@@ -5,8 +5,9 @@
 //
 // F1 or Esc on the keyboard and Minus and Plus held together (consumed in poll_merged, input_menu_gate in input.h) open it;
 // F1, Esc, B or "Continue" close it. While it is open the game gets no input (input_menu, input.h) and keeps running; the
-// cursor is released from the mouse camera. Tabs Screen, Game, Sound, Controls and Menu (L / R or Q / E switch them) hold
-// option rows (ui/option_rows.h) over the cfg settings; the bottom row has "Continue" and "Quit game".
+// cursor is released from the mouse camera. Tabs Display, Graphics, Game, Sound, Controls and the rest (L / R or
+// Q / E switch them) hold option rows (ui/option_rows.h) over the cfg settings; the bottom row has "Continue" and
+// "Quit game".
 // Test hooks (ui/menu.cpp): XCX_MENU_TEST=<frame>[:<frames per page>] opens the menu at that presented frame and saves
 // one swapchain shot per tab into XCX_MENU_TEST_DIR; XCX_MENU_TEST_SET=<frame>:<key>=<value>[,...][;...] sets settings
 // at given frames without input (SAVE=1 writes xcx.ini).
@@ -25,7 +26,9 @@ extern "C" {
 // ---- state, any thread
 int menu_is_open(void);
 void menu_toggle(void);                   // F1 / Esc on the keyboard, Minus+Plus on the pad
+int menu_keys_off(void);                  // 1 while the menu's keys (F1, Esc, F10, F2) do nothing: XCX_FAKE_PAD runs
 void menu_perf_cycle(void);               // F10: the performance overlay off, fps, full
+void menu_quit_prompt(void);              // L+R+ZL+ZR held on the pad: "Quit the game?" with No first
 
 // ---- events from the window adapter, used only while the menu is open. key: an ImGuiKey; coordinates in pixels of the
 // window's client area, which is the swapchain image.

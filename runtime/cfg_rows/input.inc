@@ -1,0 +1,23 @@
+// Controls: motion, rumble, glyphs, mouse, sticks, recording.
+// Rows: runtime/cfg_rows/README.md.
+CFG_ROW("MOTION", "input", "1", "0|1", LIVE)
+CFG_ROW("RUMBLE_STRENGTH", "input", "130", "0..300", LIVE)
+CFG_ROW("RUMBLE_CURVE", "input", "0.6", "0.2..1.5", LIVE)
+CFG_ROW("RUMBLE_TRIGGERS", "input", "0", "0|1", LIVE)
+CFG_ROW("PAD_LAYOUT", "input", "auto", "auto|nintendo|xbox", LIVE)
+CFG_ROW("GLYPH_APPEARANCE", "input", "colored", "standard|colored", LIVE)
+CFG_ROW("GLYPH_STYLE", "input", "auto", "original|auto|playstation|xbox|steam|keyboard", LIVE)
+CFG_ROW("MOUSE_SENS", "input", "1", "0..10", LIVE)
+// gamepad sticks (input.c tune_refresh): deadzone in percent (7.63: 2500 of 32767, the runtime's original), its
+// shape (axis: per axis, the original; round), resting offset "x,y" in raw units (unset: none)
+CFG_ROW("STICK_DEADZONE_L", "input", "7.63", "0..40", LIVE)
+CFG_ROW("STICK_DEADZONE_R", "input", "7.63", "0..40", LIVE)
+CFG_ROW("STICK_DEADZONE_SHAPE", "input", "axis", "axis|round", LIVE)
+CFG_ROW("STICK_CENTER_L", "input", "", NULL, LIVE)
+CFG_ROW("STICK_CENTER_R", "input", "", NULL, LIVE)
+CFG_ROW("INPUT_RECORD", "input", "", NULL, RESTART)
+CFG_KEY("INPUT")
+CFG_KEY("INPUT_SCRIPT")
+CFG_KEY("RUMBLE")
+CFG_KEY("SWKBD_ANSWER")
+CFG_KEY("SWKBD_TEST")
