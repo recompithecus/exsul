@@ -42,17 +42,27 @@ static int layer_present(const char *name) {
     return found;
 }
 
-// Mesa's drivers (RADV on Linux and the Steam Deck) keep a shader cache of their own beside our pipeline cache, by
-// default in ~/.cache and up to 1 GB: about 35 MB in a minute of the title screen. A Deck's /home is small and the game
-// usually sits on the SD card, so unless MESA_SHADER_CACHE_DIR names a folder, it goes to mesa-cache beside the exe.
-static void mesa_cache_beside_exe(void) {
+// Driver shader caches of their own beside our pipeline cache. Mesa's (RADV on Linux and the Steam Deck) defaults to
+// ~/.cache and up to 1 GB: about 35 MB in a minute of the title screen. A Deck's /home is small and the game usually
+// sits on the SD card, so unless MESA_SHADER_CACHE_DIR names a folder, it goes to mesa-cache beside the exe. NVIDIA's
+// Linux driver defaults to ~/.cache/nvidia (__GL_SHADER_DISK_CACHE_PATH, which its Vulkan driver reads too): it goes to
+// nvidia-cache beside the exe when that driver is loaded, so the game writes nothing outside its folder (docs/installer.md, "Linux release").
+static void cache_beside_exe(const char *var, const char *name, int make) {
     char dir[PLAT_PATH_MAX * 2];
-    if (plat_getenv("MESA_SHADER_CACHE_DIR", dir, sizeof dir)) return;
+    if (plat_getenv(var, dir, sizeof dir)) return;
     int len = plat_exe_path(dir, sizeof dir - 16);
     char *cut = len ? plat_last_sep(dir) : NULL;
     if (!cut) return;
-    strcpy(cut + 1, "mesa-cache");
-    plat_setenv("MESA_SHADER_CACHE_DIR", dir);
+    strcpy(cut + 1, name);
+    if (make) plat_file_mkdir_p(dir);   // NVIDIA's driver makes only its GLCache folder inside it
+    plat_setenv(var, dir);
+}
+
+static void driver_caches_beside_exe(void) {
+    cache_beside_exe("MESA_SHADER_CACHE_DIR", "mesa-cache", 0);
+#ifndef _WIN32
+    if (plat_dir_exists("/proc/driver/nvidia")) cache_beside_exe("__GL_SHADER_DISK_CACHE_PATH", "nvidia-cache", 1);
+#endif
 }
 
 static int instance_ext_present(const char *name) {
@@ -66,8 +76,10 @@ static int instance_ext_present(const char *name) {
     return found;
 }
 
+static int g_surface_caps2;   // VK_KHR_get_surface_capabilities2 is enabled on the instance
+
 static int create_instance(void) {
-    mesa_cache_beside_exe();
+    driver_caches_beside_exe();
     const char *ext[24];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 7);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
@@ -79,6 +91,14 @@ static int create_instance(void) {
     if (validate) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     if (vk_hdr_wanted() && instance_ext_present(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))   // HDR10 surface formats
         ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
+#ifdef _WIN32
+    // VK_EXT_full_screen_exclusive (create_device) needs it: Borderless and Fullscreen tell the driver whether it may
+    // take the monitor for the swapchain (gfx_present.c create_swapchain)
+    if (instance_ext_present(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+        ext[n_ext++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+        g_surface_caps2 = 1;
+    }
+#endif
     vk_dlss_instance_exts(ext, &n_ext, 24);   // NGX's, with upscaler = dlss (vk_dlss.c)
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "XCX Recomp",
                              .pEngineName = "XCX Recomp", .apiVersion = VK_API_VERSION_1_3};
@@ -219,18 +239,18 @@ typedef struct {
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR lr;
 } FeatureChain;
 
-// XCX_VRAM_LIMIT=<MiB>: a test of small cards on a large one. Right after the allocator is made, device-local memory
-// is taken in 256 MiB blocks and held until shutdown, until the largest device-local heap has about that many MiB
-// left, so the driver's paging sees a card of that size. vk_mem_vram takes the blocks out of both the usage and the
-// budget it reports, so the mirror budget check (vk_memory.c, mirror_create) also measures its margin against the
-// small card's budget. The blocks are never bound or touched.
-#define BALLAST_MAX 256
-static VkDeviceMemory ballast[BALLAST_MAX];
-static int n_ballast;
+// XCX_VRAM_LIMIT=<MiB>: a test of small cards on a large one (issue #211, a 2 GB GeForce 920MX). The largest
+// device-local heap is limited to that many MiB through VMA's heap size limit (VmaAllocatorCreateInfo.pHeapSizeLimit):
+// past it every VMA allocation of that heap fails with VK_ERROR_OUT_OF_DEVICE_MEMORY, as on the small card once its
+// memory is spent, and vk_mem_vram reports a budget of 15/16 of the limit (the 920MX reported 1848 to 1875 of 2002 MiB)
+// against the process's use of the heap, so the mirror placement (vk_memory.c mirror_create) and the texture trim
+// (vk_texture.c trim_released) see the small card. The earlier form of this test held device memory unused; it only tested
+// paging: on a card shared with other programs the driver moved the held blocks to host memory.
+static VkDeviceSize heap_limit[VK_MAX_MEMORY_HEAPS];
 
-static void vram_limit(void) {
+static const VkDeviceSize *vram_limit(void) {
     const char *e = cfg_get("XCX_VRAM_LIMIT");
-    if (!e || !*e) return;
+    if (!e || !*e) return NULL;
     uint64_t want = strtoull(e, NULL, 10) << 20;
     const VkPhysicalDeviceMemoryProperties *mp = &g_vk.mem_props;
     uint32_t heap = UINT32_MAX;
@@ -238,25 +258,17 @@ static void vram_limit(void) {
         if ((mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
             (heap == UINT32_MAX || mp->memoryHeaps[h].size > mp->memoryHeaps[heap].size))
             heap = h;
-    uint32_t type = UINT32_MAX;
-    for (uint32_t t = 0; t < mp->memoryTypeCount && type == UINT32_MAX; t++)
-        if (mp->memoryTypes[t].heapIndex == heap && mp->memoryTypes[t].propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-            type = t;
-    if (heap == UINT32_MAX || type == UINT32_MAX || !want || want >= mp->memoryHeaps[heap].size) {
-        rt_log("vk: XCX_VRAM_LIMIT=%s: no device-local heap larger than that, nothing held", e);
-        return;
+    if (heap == UINT32_MAX || !want || want >= mp->memoryHeaps[heap].size) {
+        rt_log("vk: XCX_VRAM_LIMIT=%s: no device-local heap larger than that, no limit", e);
+        return NULL;
     }
-    uint64_t take = mp->memoryHeaps[heap].size - want, held = 0;
-    while (held < take && n_ballast < BALLAST_MAX) {
-        uint64_t n = take - held < (256ull << 20) ? take - held : 256ull << 20;
-        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = n, .memoryTypeIndex = type};
-        if (vkAllocateMemory(g_vk.device, &ai, NULL, &ballast[n_ballast]) != VK_SUCCESS) break;
-        n_ballast++, held += n;
-    }
-    g_vk.vram_held = held;
-    rt_log("vk: XCX_VRAM_LIMIT=%s: holding %.0f MiB of heap %u (%.0f MiB) in %d blocks, %.0f MiB left", e,
-           held / 1048576.0, heap, mp->memoryHeaps[heap].size / 1048576.0, n_ballast,
-           (mp->memoryHeaps[heap].size - held) / 1048576.0);
+    for (uint32_t h = 0; h < VK_MAX_MEMORY_HEAPS; h++) heap_limit[h] = VK_WHOLE_SIZE;
+    heap_limit[heap] = want;
+    g_vk.vram_limit_heap = heap;
+    g_vk.vram_limit = want;
+    rt_log("vk: XCX_VRAM_LIMIT=%s: heap %u (%.0f MiB) limited to %.0f MiB, budget %.0f MiB", e, heap,
+           mp->memoryHeaps[heap].size / 1048576.0, want / 1048576.0, (want - want / 16) / 1048576.0);
+    return heap_limit;
 }
 
 static int create_device(void) {
@@ -264,7 +276,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[48];
+    const char *ext[49];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
 
@@ -308,7 +320,13 @@ static int create_device(void) {
     }
     // GPU breadcrumbs for a lost device (vk_crumbs.c): AMD's drivers and RADV report it.
     if (has_ext(ep, ne, VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) { g_vk.has_buffer_marker = 1; ext[n_ext++] = VK_AMD_BUFFER_MARKER_EXTENSION_NAME; }
-    vk_dlss_device_exts(ep, ne, ext, &n_ext, 46);   // NGX's (vk_dlss.c); the two slots after them stay for the library
+#ifdef _WIN32
+    if (g_surface_caps2 && has_ext(ep, ne, "VK_EXT_full_screen_exclusive")) {
+        g_vk.has_full_screen_exclusive = 1;
+        ext[n_ext++] = "VK_EXT_full_screen_exclusive";   // the name lives in vulkan_win32.h
+    }
+#endif
+    vk_dlss_device_exts(ep, ne, ext, &n_ext, 47);   // NGX's (vk_dlss.c); the two slots after them stay for the library
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
     void **gpl_link = NULL;
     if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
@@ -387,9 +405,8 @@ static int create_device(void) {
                                  .vulkanApiVersion = VK_API_VERSION_1_3,
                                  .flags = (g_vk.has_buffer_device_address ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0) |
                                           (g_vk.has_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0),
-                                 .pDeviceMemoryCallbacks = vk_headroom_callbacks()};
+                                 .pDeviceMemoryCallbacks = vk_headroom_callbacks(), .pHeapSizeLimit = vram_limit()};
     if ((r = vmaCreateAllocator(&ai, &g_vk.vma)) != VK_SUCCESS) { rt_log("vk: vmaCreateAllocator failed (%d)", (int)r); return 0; }
-    vram_limit();
 
     VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                     .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
@@ -412,8 +429,6 @@ static void destroy_all(void) {
     if (g_vk.timeline) vkDestroySemaphore(g_vk.device, g_vk.timeline, NULL);
     vk_headroom_stop();
     if (g_vk.vma) vmaDestroyAllocator(g_vk.vma);
-    for (int i = 0; i < n_ballast; i++) vkFreeMemory(g_vk.device, ballast[i], NULL);
-    n_ballast = 0;
     if (g_vk.device) vkDestroyDevice(g_vk.device, NULL);
     if (g_vk.messenger) {
         PFN_vkDestroyDebugUtilsMessengerEXT f =

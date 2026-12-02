@@ -15,6 +15,8 @@
 // is allocated.
 // XCX_VRAM_HEADROOM=0 turns it off.
 
+#include <string.h>
+
 #include "cfg.h"
 #include "host.h"
 #include "vk.h"
@@ -49,7 +51,8 @@ static void VKAPI_PTR on_allocate(VmaAllocator a, uint32_t type, VkDeviceMemory 
 
 const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void) {
     static const VmaDeviceMemoryCallbacks cb = {.pfnAllocate = on_allocate};
-    H.on = !cfg_get("XCX_VRAM_HEADROOM") || cfg_bool("XCX_VRAM_HEADROOM");
+    const char *on = cfg_get("XCX_VRAM_HEADROOM");   // no row with a default: "0" turns it off
+    H.on = !(on && !strcmp(on, "0"));
     return H.on ? &cb : NULL;
 }
 

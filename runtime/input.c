@@ -13,19 +13,26 @@
 #include <SDL3/SDL.h>
 
 #include "cfg.h"
+#include "cheats.h"
 #include "host.h"
 #include "input.h"
+#include "input_glyphs.h"
 #include "input_map.h"
 #include "input_wsys.h"
+#include "test_hooks.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
 #include "vk.h"
 #include "platform/platform.h"
 
-enum { STICK_MAX = 32767, STICK_DEAD = 2500, STICK_DIR = 16384, TRIGGER_ON = 16384, RESCAN_MS = 1000 };
+enum { STICK_MAX = 32767, STICK_DIR = 16384, TRIGGER_ON = 16384, RESCAN_MS = 1000 };
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static int state;                    // 0 not started, 1 running, -1 disabled or SDL failed
+static GlyphIntent glyph_intent;
+static int glyph_family;
+static GlyphIntentSample glyph_sample;
+static volatile int32_t g_block, g_menu;
 static SDL_Gamepad *pad;
 static uint64_t next_scan;
 static int pad_rumble;               // the open gamepad has rumble motors
@@ -55,8 +62,12 @@ static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
 // frame), so it lands at the same game time at any frame rate and load length. A timed event shorter than a frame is
 // applied once. In a script with timed lines (a recording) the untimed ones belong before the world clock: they stop
 // when it starts, as the load ends at another tick in each run.
-// at, hold: ticks, or microseconds of the world clock when timed.
-typedef struct { uint64_t at, hold; int bit, stick, timed; int32_t x, y; int logged; char text[48]; } ScriptEv;
+// A button line may end in "every <ticks> until world" (test boots: tools/input/load_save_fast.txt): the press
+// repeats every <ticks> from <frame> until the game starts reading the world's files (test_world_loaded, which turns
+// on when the save load begins), like a player pressing A through the title until it loads; presses the title isn't
+// ready for are ignored as a controller's would be. Saves most of the fixed script's waits.
+// at, hold: ticks, or microseconds of the world clock when timed. every: repeat period in ticks (0 = once).
+typedef struct { uint64_t at, hold, every; int bit, stick, timed, until_world, stopped; int32_t x, y; int logged; char text[48]; } ScriptEv;
 static const struct { const char *name; int bit; } script_buttons[] = {
     {"A", B_A}, {"B", B_B}, {"X", B_X}, {"Y", B_Y}, {"LCLICK", B_STICK_L}, {"RCLICK", B_STICK_R}, {"L", B_L}, {"R", B_R},
     {"ZL", B_ZL}, {"ZR", B_ZR}, {"PLUS", B_PLUS}, {"MINUS", B_MINUS}, {"LEFT", B_LEFT}, {"UP", B_UP}, {"RIGHT", B_RIGHT}, {"DOWN", B_DOWN},
@@ -97,7 +108,13 @@ static void script_load(void) {
                 if (!strcmp(name, script_buttons[i].name)) e.bit = script_buttons[i].bit;
             if (e.bit < 0) { rt_log("input: script line %d: unknown button %s", ln, name); continue; }
             if (sscanf(line + off, "%lf", &c) == 1 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
-            snprintf(e.text, sizeof e.text, "%s", name);
+            const char *ev = strstr(line + off, "every");
+            long per = 0;
+            if (!timed && ev && sscanf(ev, "every %ld", &per) == 1 && per > (long)e.hold) {
+                e.every = (uint64_t)per;
+                e.until_world = strstr(ev, "until world") != NULL;
+            }
+            snprintf(e.text, sizeof e.text, "%s%s", name, e.every ? " (repeated)" : "");
         }
         if (script_n == cap) {
             cap = cap ? cap * 2 : 32;
@@ -111,22 +128,61 @@ static void script_load(void) {
     rt_log("input: script %s, %d events", path, script_n);
 }
 
+// Test hook (ui/menu.cpp, the plan's "scriptdone" line): 1 once every untimed XCX_INPUT_SCRIPT event has ended,
+// or there is no script. Timed (@ms) events belong to the world clock and don't count.
+int input_script_done(void) {
+    plat_mutex_lock(&lock);
+    if (!script_state) script_load();
+    uint64_t tick = frame_step_ticks();
+    int done = 1;
+    for (int i = 0; i < script_n; i++) {
+        const ScriptEv *e = &script_ev[i];
+        // an "every" line counts as done once the save loads (until world) or after its first press (it repeats for
+        // the whole run otherwise, and a plan's scriptdone would never end)
+        int pending = e->every && e->until_world ? !test_world_loaded() : !e->timed && tick < e->at + e->hold;
+        if (pending) done = 0;
+    }
+    plat_mutex_unlock(&lock);
+    return done;
+}
+
+// With XCX_FAKE_PAD on, the script's LSTICK/RSTICK lines move the virtual gamepad's raw sticks (fake_apply,
+// from the next poll) instead of being merged after the shaping, so they go through SDL, the deadzone, the center
+// and the shaping like a controller's sticks. Button lines are still merged as before.
+static int fake_state;                      // XCX_FAKE_PAD: 0 not set up, 1 on, -1 off (fake_start)
+static int32_t fake_script[2][2];           // the script's sticks this poll, raw SDL axes (y down)
+static int fake_script_on[2];               // ... and whether a stick line holds each stick
+
 static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     if (!script_state) script_load();
     if (!script_n) return;
+    fake_script_on[0] = fake_script_on[1] = 0;
     uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), tick = frame_step_ticks();
     int64_t w = frame_step_world_us();
     for (int i = 0; i < script_n; i++) {
         ScriptEv *e = &script_ev[i];
         if (e->timed ? w < 0 : script_mixed && w >= 0) continue;
         uint64_t now = e->timed ? (uint64_t)w : tick;
-        if (now < e->at || (now >= e->at + e->hold && (e->logged || !e->timed))) continue;
+        if (e->every) {
+            if (e->stopped || now < e->at) continue;
+            if (e->until_world && test_world_loaded()) {
+                e->stopped = 1;
+                rt_log("input: script frame %llu tick %llu: %s stops: the world is loading", (unsigned long long)fr,
+                       (unsigned long long)tick, e->text);
+                continue;
+            }
+            if ((now - e->at) % e->every >= e->hold) continue;
+        } else if (now < e->at || (now >= e->at + e->hold && (e->logged || !e->timed))) continue;
         if (!e->logged) {
             e->logged = 1;
             if (e->timed) rt_log("input: script frame %llu at %.1f ms: %s", (unsigned long long)fr, w / 1000.0, e->text);
             else rt_log("input: script frame %llu tick %llu: %s", (unsigned long long)fr, (unsigned long long)tick, e->text);
         }
-        if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
+        if (e->stick && fake_state == 1) {   // through the virtual gamepad (the script's y is up, SDL's down)
+            fake_script_on[e->stick - 1] = 1;
+            fake_script[e->stick - 1][0] = e->x;
+            fake_script[e->stick - 1][1] = -e->y;
+        } else if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
         else *b |= 1ull << e->bit;
     }
 }
@@ -221,6 +277,155 @@ static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
     if (wrote) fflush(rec);
 }
 
+// Test hook (test_hooks.h). XCX_FAKE_PAD=<file> or 1: an SDL virtual gamepad stands in for a controller, so the stick deadzone
+// and calibration code (pad_sticks, input_pad_sticks, the menu's cal_tick) runs on scripted raw axes with no hardware.
+// File lines "<frame> <lx> <ly> <rx> <ry>": raw SDL stick axes (-32768..32767, y down) from that presented frame on,
+// until the next line (the frame clock XCX_MENU_TEST uses). With 1 there is no file: the sticks rest at 0 until
+// input_fake_pad_set (the menu's XCX_MENU_TEST_CAL plan) moves them. While it is on, scan_pads opens only the fake pad
+// (a real controller is ignored) and the keyboard and mouse reach neither the game nor the sticks, so nothing touches
+// a run.
+typedef struct { uint64_t at; int16_t ax[4]; } FakeEv;
+static FakeEv *fake_ev;
+static int fake_n, fake_next;
+static SDL_JoystickID fake_id;
+static SDL_Joystick *fake_joy;
+static int16_t fake_cur[4];                 // the sticks now, before the wobble
+static int fake_wob_axis = -1, fake_wob_amp; // input_fake_pad_wobble
+static int16_t fake_sent[4];                // the axes last given to SDL (fake_apply writes only changes)
+static int fake_sent_ok;                    // bit i: fake_sent[i] is what this gamepad has
+
+static int16_t fake_axis(long v) { return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); }
+
+// Under lock: plug the virtual gamepad in (again); 1 if it is there.
+static int fake_attach(void) {
+    fake_sent_ok = 0;   // a new gamepad starts at rest: write every axis once
+    SDL_VirtualJoystickDesc d;
+    SDL_INIT_INTERFACE(&d);
+    d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    d.name = "XCX fake pad (XCX_FAKE_PAD)";
+    fake_id = SDL_AttachVirtualJoystick(&d);
+    fake_joy = fake_id ? SDL_OpenJoystick(fake_id) : NULL;
+    if (!fake_joy) {
+        rt_log("input: XCX_FAKE_PAD: no virtual gamepad (%s)", SDL_GetError());
+        if (fake_id) SDL_DetachVirtualJoystick(fake_id);
+        fake_id = 0;
+        return 0;
+    }
+    SDL_SetJoystickVirtualAxis(fake_joy, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);   // triggers released
+    SDL_SetJoystickVirtualAxis(fake_joy, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+    return 1;
+}
+
+// Under lock, after SDL_Init.
+static void fake_start(void) {
+    fake_state = -1;
+    if (!test_key_set("XCX_FAKE_PAD")) return;
+    const char *path = test_key("XCX_FAKE_PAD");
+    FILE *f = strcmp(path, "1") ? fopen(path, "r") : NULL;
+    if (strcmp(path, "1") && !f) { rt_log("input: cannot open XCX_FAKE_PAD %s", path); return; }
+    char line[257];   // 254 characters and a line end (CR LF) and the end of the string
+    int cap = 0;
+    for (int ln = 1; f && fgets(line, sizeof line, f); ln++) {
+        if (!strchr(line, '\n') && !feof(f)) {   // longer than the buffer: left out whole, never split
+            for (int ch; (ch = fgetc(f)) != EOF && ch != '\n';) {}
+            rt_log("input: XCX_FAKE_PAD line %d is longer than %d characters; left out", ln, (int)sizeof line - 3);
+            continue;
+        }
+        if (ln == 1 && !memcmp(line, "\xEF\xBB\xBF", 3)) memmove(line, line + 3, strlen(line + 3) + 1);   // UTF-8 BOM
+        char *h = strchr(line, '#');
+        if (h) *h = 0;
+        double at;
+        long v[4];
+        if (sscanf(line, "%lf %ld %ld %ld %ld", &at, &v[0], &v[1], &v[2], &v[3]) != 5) continue;
+        if (!(at >= 0 && at < 1e15)) continue;   // NaN fails every compare, so test the range this way round
+        if (fake_n == cap) {
+            cap = cap ? cap * 2 : 64;
+            FakeEv *grown = realloc(fake_ev, (size_t)cap * sizeof *fake_ev);
+            if (!grown) break;
+            fake_ev = grown;
+        }
+        FakeEv *e = &fake_ev[fake_n++];
+        e->at = (uint64_t)at;
+        for (int i = 0; i < 4; i++) e->ax[i] = fake_axis(v[i]);
+    }
+    if (f) fclose(f);
+    for (int i = 1; i < fake_n; i++)   // in frame order (fake_apply walks them forward): a file's lines may not be
+        for (int j = i; j > 0 && fake_ev[j - 1].at > fake_ev[j].at; j--) {
+            FakeEv t = fake_ev[j];
+            fake_ev[j] = fake_ev[j - 1], fake_ev[j - 1] = t;
+        }
+    if (!fake_attach()) return;
+    fake_state = 1;
+    rt_log("input: XCX_FAKE_PAD %s: virtual gamepad, %d stick lines; XCX_INPUT_SCRIPT stick lines move its sticks; real "
+           "controllers, keyboard and mouse ignored", path,
+           fake_n);
+}
+
+static void fake_log(const char *why) {
+    static int logged;
+    if (logged++ < 64)
+        rt_log("input: fake pad frame %llu (%s): left %d,%d right %d,%d", (unsigned long long)__atomic_load_n(
+               &gfx_counters.frames, __ATOMIC_RELAXED), why, fake_cur[0], fake_cur[1], fake_cur[2], fake_cur[3]);
+}
+
+// Under lock, before SDL_UpdateGamepads: the script's axes for this frame, and the wobble (its sign flips every
+// 3 presented frames, so the calibration, which samples once per laid-out frame, sees both ends).
+static void fake_apply(void) {
+    if (fake_state != 1 || !fake_joy) return;
+    uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (fake_next < fake_n && fake_ev[fake_next].at <= fr) {
+        while (fake_next + 1 < fake_n && fake_ev[fake_next + 1].at <= fr) fake_next++;
+        memcpy(fake_cur, fake_ev[fake_next++].ax, sizeof fake_cur);
+        fake_log("script");
+    }
+    for (int i = 0; i < 4; i++) {
+        int st = i / 2;   // a script stick line (XCX_INPUT_SCRIPT) holds its stick over the plan's position
+        long v = fake_script_on[st] ? fake_script[st][i % 2] : fake_cur[i];
+        if (!fake_script_on[st] && i == fake_wob_axis) v += fr / 3 % 2 ? fake_wob_amp : -fake_wob_amp;
+        int16_t a = fake_axis(v);
+        if (fake_sent_ok & 1 << i && fake_sent[i] == a) continue;   // unchanged: SDL keeps the last value
+        SDL_SetJoystickVirtualAxis(fake_joy, SDL_GAMEPAD_AXIS_LEFTX + i, a);
+        fake_sent[i] = a, fake_sent_ok |= 1 << i;
+    }
+}
+
+void input_fake_pad_set(const int16_t ax[4]) {
+    plat_mutex_lock(&lock);
+    memcpy(fake_cur, ax, sizeof fake_cur);
+    fake_wob_axis = -1;
+    if (fake_state == 1) fake_log("set");
+    plat_mutex_unlock(&lock);
+}
+
+// Unplugging closes and detaches the virtual gamepad (scan_pads then sees it gone); plugging attaches a new one, which
+// the next rescan opens (RESCAN_MS), as with a real controller.
+void input_fake_pad_plug(int on) {
+    plat_mutex_lock(&lock);
+    if (fake_state == 1 && !on && fake_joy) {
+        SDL_CloseJoystick(fake_joy);
+        SDL_DetachVirtualJoystick(fake_id);
+        fake_joy = NULL;
+        fake_id = 0;
+        rt_log("input: fake pad unplugged");
+    } else if (fake_state == 1 && on && !fake_joy && fake_attach()) {
+        next_scan = 0;   // looked for at the next read, not a whole rescan period later
+        rt_log("input: fake pad plugged in");
+    }
+    plat_mutex_unlock(&lock);
+}
+
+int input_fake_pad_on(void) { return __atomic_load_n(&fake_state, __ATOMIC_RELAXED) == 1; }
+
+void input_fake_pad_wobble(int axis, int amp) {
+    plat_mutex_lock(&lock);
+    fake_wob_axis = axis >= 0 && axis < 4 ? axis : -1;
+    fake_wob_amp = amp;
+    if (fake_state == 1) rt_log("input: fake pad: axis %d wobbles by +-%d every 3 frames", axis, amp);
+    plat_mutex_unlock(&lock);
+}
+
 static float mouse_sens = -1;              // XCX_MOUSE_SENS, 0 = mouse camera off; live (cfg_version)
 static unsigned mouse_sens_seen;
 
@@ -261,9 +466,36 @@ static void mouse_camera(int32_t out[2]) {
     out[1] = held[1];
 }
 
-static int32_t axis(int16_t v) {
-    int32_t a = v < -STICK_MAX ? -STICK_MAX : v;
-    return a > -STICK_DEAD && a < STICK_DEAD ? 0 : a;
+// The gamepad sticks' deadzones, their shape and the resting offsets (XCX_STICK_DEADZONE_L/R in percent,
+// XCX_STICK_DEADZONE_SHAPE, XCX_STICK_CENTER_L/R "x,y" in raw units; input_stick_shape). Live: read again when
+// cfg_version changes. Under `lock`.
+static struct { float dead; int32_t cx, cy; } tune[2];
+static int tune_round;
+static unsigned tune_seen, tune_ok;
+
+static void tune_refresh(void) {
+    unsigned ver = cfg_version();
+    if (tune_ok && ver == tune_seen) return;
+    tune_ok = 1, tune_seen = ver;
+    tune_round = !strcmp(cfg_value("XCX_STICK_DEADZONE_SHAPE"), "round");
+    static const char *const dead_key[2] = {"XCX_STICK_DEADZONE_L", "XCX_STICK_DEADZONE_R"};
+    static const char *const center_key[2] = {"XCX_STICK_CENTER_L", "XCX_STICK_CENTER_R"};
+    for (int s = 0; s < 2; s++) {
+        double d = cfg_double(dead_key[s]);
+        tune[s].dead = (float)(d < 0 ? 0 : d > 40 ? 0.4 : d / 100);   // the setting's range, 0..40 (cfg.c)
+        input_stick_center_parse(cfg_get(center_key[s]), &tune[s].cx, &tune[s].cy);
+    }
+}
+
+// Under `lock`, with the open gamepad: its raw stick axes (lx, ly, rx, ry as SDL reports them) and the sticks the game
+// sees (shaped, up +y).
+static void pad_sticks(int16_t raw[4], int32_t sl[2], int32_t sr[2]) {
+    static const SDL_GamepadAxis ax[4] = {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTX,
+                                          SDL_GAMEPAD_AXIS_RIGHTY};
+    for (int i = 0; i < 4; i++) raw[i] = SDL_GetGamepadAxis(pad, ax[i]);
+    tune_refresh();
+    input_stick_shape(raw[0], raw[1], tune[0].cx, tune[0].cy, tune[0].dead, tune_round, sl);
+    input_stick_shape(raw[2], raw[3], tune[1].cx, tune[1].cy, tune[1].dead, tune_round, sr);
 }
 
 // Open the first gamepad when none is open or the open one went away; logs once per change.
@@ -273,11 +505,13 @@ static void scan_pads(void) {
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
         plat_xchg32(&pad_layout_shown, -1);
         for (int i = 0; i < 4; i++) plat_xchg32(&pad_labels[i], PAD_LABEL_NONE);
+        glyph_family = GLYPH_PAD_UNKNOWN;
         rt_log("input: gamepad disconnected");
     }
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
-    for (int i = 0; ids && i < n && !pad; i++) pad = SDL_OpenGamepad(ids[i]);
+    for (int i = 0; ids && i < n && !pad; i++)
+        if (fake_state != 1 || ids[i] == fake_id) pad = SDL_OpenGamepad(ids[i]);   // XCX_FAKE_PAD alone
     SDL_free(ids);
     if (!pad) return;
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
@@ -294,6 +528,14 @@ static void scan_pads(void) {
                                             : lb == SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE ? PAD_LABEL_TRIANGLE
                                                                                       : PAD_LABEL_NONE);
     }
+    SDL_GamepadType family = SDL_GetGamepadType(pad);
+    glyph_family = family == SDL_GAMEPAD_TYPE_PS3 || family == SDL_GAMEPAD_TYPE_PS4 || family == SDL_GAMEPAD_TYPE_PS5 ? GLYPH_PAD_PS :
+                   family == SDL_GAMEPAD_TYPE_XBOX360 || family == SDL_GAMEPAD_TYPE_XBOXONE ? GLYPH_PAD_XBOX :
+                   family == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || family == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
+                   family == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT || family == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT ? GLYPH_PAD_SWITCH : GLYPH_PAD_UNKNOWN;
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    if (family == SDL_GAMEPAD_TYPE_STEAM) glyph_family = GLYPH_PAD_STEAM;
+#endif
     pad_layout = -1;
     int motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
     rt_log("input: gamepad \"%s\" (%s, %s, east button %s)", SDL_GetGamepadName(pad), pad_rumble ? "rumble" : "no rumble",
@@ -343,6 +585,7 @@ static void start(void) {
     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
     else state = 1;
     if (state == 1) {
+        if (TEST_HOOKS_ON()) fake_start();   // XCX_FAKE_PAD
         scan_pads();
         if (!pad) rt_log("input: no gamepad (keyboard only until one is connected)");
     }
@@ -364,6 +607,7 @@ static void pick(int32_t *x, int32_t *y, int32_t kx, int32_t ky) {
 // Under lock, state 1: the open gamepad's inputs by position (pd[PAD_*] != 0 held); 0 without a connected gamepad.
 static int pad_physical(uint8_t pd[PAD_COUNT]) {
     if ((!pad || !SDL_GamepadConnected(pad)) && plat_now_ns() / 1000000u >= next_scan) { next_scan = plat_now_ns() / 1000000u + RESCAN_MS; scan_pads(); }
+    if (TEST_HOOKS_ON()) fake_apply();   // XCX_FAKE_PAD
     SDL_UpdateGamepads();
     if (!pad || !SDL_GamepadConnected(pad)) return 0;
     for (int p = PAD_SOUTH; p < PAD_ZL; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);
@@ -376,12 +620,17 @@ static int pad_physical(uint8_t pd[PAD_COUNT]) {
 // sticks; 0 without a connected gamepad.
 static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     uint8_t pd[PAD_COUNT] = {0};
+    glyph_sample.device = 0; glyph_sample.buttons = 0;
+    memset(glyph_sample.axes, 0, sizeof glyph_sample.axes);
     if (!pad_physical(pd)) return 0;
+    glyph_sample.device = SDL_GetJoystickID(SDL_GetGamepadJoystick(pad));
+    for (int i = 1; i < PAD_ZL; i++) if (pd[i]) glyph_sample.buttons |= 1u << i;
+    static const SDL_GamepadAxis ax[6] = {SDL_GAMEPAD_AXIS_LEFTX,SDL_GAMEPAD_AXIS_LEFTY,
+        SDL_GAMEPAD_AXIS_RIGHTX,SDL_GAMEPAD_AXIS_RIGHTY,SDL_GAMEPAD_AXIS_LEFT_TRIGGER,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER};
+    for (int i = 0; i < 6; i++) glyph_sample.axes[i] = SDL_GetGamepadAxis(pad,ax[i]);
     *b |= input_map_pad_buttons(pd, pad_layout_get());
-    sl[0] = axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX));
-    sl[1] = -axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY));
-    sr[0] = axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX));
-    sr[1] = -axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
+    int16_t raw[4];
+    pad_sticks(raw, sl, sr);
     return 1;
 }
 
@@ -390,10 +639,13 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
     plat_mutex_lock(&lock);
     if (!state) start();
+    memset(glyph_sample.keys, 0, sizeof glyph_sample.keys);
+    glyph_sample.device = glyph_sample.buttons = 0;
+    memset(glyph_sample.axes, 0, sizeof glyph_sample.axes);
     if (state > 0) {
         binds_refresh();
         if (state == 1) pad_read(&b, sl, sr);
-        if (ikb_foreground()) {
+        if (ikb_foreground() && !(TEST_HOOKS_ON() && fake_state == 1)) {   // not under XCX_FAKE_PAD
             uint8_t down[KEY_COUNT] = {0};
             // Mouse buttons count only while the cursor is captured, and a button already held when the capture began
             // (the click that refocused the window) is ignored until it is released.
@@ -408,6 +660,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
                 if (!cap || mouse_ignore[k]) down[k] = 0;
             }
             was_captured = cap;
+            for (int k = 1; k < KEY_COUNT; k++) glyph_sample.keys[k] = down[k] && ikb_intent_down(k);
             b |= input_map_buttons(down);
             int32_t k[2];
             input_map_stick(down, 0, k);
@@ -418,8 +671,26 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             pick(&sr[0], &sr[1], k[0], k[1]);
         }
     }
+    glyph_sample.active = state > 0 && ikb_foreground() && !menu_is_open() && !g_block && !g_menu;
+    glyph_sample.captured = ikb_captured(); glyph_sample.now = plat_now_ns();
+    ikb_intent_mouse_take(&glyph_sample.mouse_x, &glyph_sample.mouse_y);
+    // Classify the copied pre-merge physical states; scripts cannot select the display source.
+    int previous_source = glyph_intent.source;
+    glyph_intent_sample(&glyph_intent, &glyph_sample);
+    static unsigned source_messages;
+    if (previous_source != glyph_intent.source && source_messages++ < 32)
+        rt_log("glyph input: intentional source %s, exposed controller family %d",
+               glyph_intent.source == GLYPH_SOURCE_PAD ? "controller" : glyph_intent.source == GLYPH_SOURCE_KEYBOARD ? "keyboard/mouse" : "none",
+               glyph_family);
     script_apply(&b, sl, sr);
     rec_apply(b, sl, sr);
+    // L+R+ZL+ZR held for a second ask whether to quit, over the game or the open menu (before the menu's gate, which
+    // empties the pad while the menu is open). A switched-on cheat that acts on the four buttons (Custom Augments)
+    // gets them instead: the gate would hide them from the game and the cheats.
+    static InputQuitHold quit_hold;
+    const uint64_t quit_chord = 1ull << B_L | 1ull << B_R | 1ull << B_ZL | 1ull << B_ZR;
+    int quit = (b & quit_chord) == quit_chord && cheats_wait_for(quit_chord) ? 0
+             : input_quit_gate(&quit_hold, plat_now_ns(), &b);
     // Minus and Plus held together (gamepad or keys) open or close the menu and never reach the game
     static int combo_held;
     int32_t st[4] = {sl[0], sl[1], sr[0], sr[1]};
@@ -430,6 +701,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();
+    if (quit) menu_quit_prompt();
     stick_bits(&b, sl[0], sl[1], B_SL_LEFT);
     stick_bits(&b, sr[0], sr[1], B_SR_LEFT);
     *buttons = b; *lx = sl[0]; *ly = sl[1]; *rx = sr[0]; *ry = sr[1];
@@ -438,12 +710,12 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
 // Text entry (swkbd_*.c): while it is open the game reads no input, as behind the keyboard applet; after it closes
 // the game reads none until every button and stick direction is released, so the press that closed it stays there.
 // g_block: 0 off, 1 text entry open, 2 closed, waiting for the release. The cursor is released while it is open.
-static volatile int32_t g_block;
-static volatile int32_t g_menu;   // the in-game menu, the same way (input_menu)
 
 int input_cursor_allowed(void) {
     const char *in = cfg_get("XCX_INPUT");
-    return g_block != 1 && g_menu != 1 && mouse_sens_get() > 0 && !(in && !strcmp(in, "none"));
+    // XCX_FAKE_PAD: a test window never captures the person's mouse (it ignores the mouse anyway)
+    return g_block != 1 && g_menu != 1 && mouse_sens_get() > 0 && !(in && !strcmp(in, "none")) &&
+           !(TEST_HOOKS_ON() && input_fake_pad_on());
 }
 
 void input_block(int on) {
@@ -476,6 +748,21 @@ void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int
     poll_merged(buttons, lx, ly, rx, ry);
 }
 
+// Called from the menu thread (Controls: the stick view and calibration). pad_physical runs SDL_UpdateGamepads and,
+// while no gamepad is open, scan_pads here too, not only on the game's input thread; `lock` serialises both callers,
+// so the two never touch SDL's gamepad state or `pad` at the same time.
+int input_pad_sticks(int16_t raw[4], int32_t shaped[4]) {
+    memset(raw, 0, 4 * sizeof *raw);
+    memset(shaped, 0, 4 * sizeof *shaped);
+    uint8_t pd[PAD_COUNT];
+    plat_mutex_lock(&lock);
+    if (!state) start();
+    int ok = state == 1 && pad_physical(pd);
+    if (ok) pad_sticks(raw, shaped, shaped + 2);
+    plat_mutex_unlock(&lock);
+    return ok;
+}
+
 int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
@@ -488,6 +775,31 @@ int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     *lx = sl[0];
     *ly = sl[1];
     return ok;
+}
+
+// Test hook: a Switch button (B_*) pressed (down 1) or released on XCX_FAKE_PAD's virtual gamepad, through the physical
+// button the layout and binds in effect turn into it (Switch A is south under the Xbox layout, east under Nintendo's),
+// so a press takes the whole path a player's controller press takes. Returns the PAD_* used; 0 when no fake pad is on
+// or no physical button gives that one.
+int input_fake_pad_button(int bit, int down) {
+    int used = 0;
+    plat_mutex_lock(&lock);
+    if (fake_state == 1 && fake_joy && state > 0) {
+        binds_refresh();
+        int layout = pad_layout_get();
+        for (int p = PAD_SOUTH; p <= PAD_ZR && !used; p++) {
+            uint8_t pd[PAD_COUNT] = {0};
+            pd[p] = 1;
+            if (input_map_pad_buttons(pd, layout) & (1ull << bit)) used = p;
+        }
+        if (used == PAD_ZL || used == PAD_ZR)
+            SDL_SetJoystickVirtualAxis(fake_joy, used == PAD_ZL ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
+                                       down ? 32767 : -32768);
+        else if (used)
+            SDL_SetJoystickVirtualButton(fake_joy, pad_sdl[used], down != 0);
+    }
+    plat_mutex_unlock(&lock);
+    return used;
 }
 
 uint16_t rumble_motor(float a, float curve, float strength) {
@@ -503,6 +815,22 @@ int input_pad_layout(void) {
 int input_pad_label(int pad_id) {
     if (pad_id < PAD_SOUTH || pad_id > PAD_NORTH) return PAD_LABEL_NONE;
     return (int)plat_cas32(&pad_labels[pad_id - PAD_SOUTH], 0, 0);
+}
+
+void input_glyph_snapshot(int *source, int *family, int *layout, InputMap *map) {
+    plat_mutex_lock(&lock);
+    if (!state) start();
+    if (state > 0) binds_refresh();
+    *source = glyph_intent.source;
+    int connected = pad && SDL_GamepadConnected(pad);
+    *family = connected ? glyph_family : GLYPH_PAD_UNKNOWN;
+    // A forced controller style still needs the bindings of a layout when no controller is connected. Take it from the pad_layout setting; auto gives the Xbox layout.
+    *layout = connected ? pad_layout_get() : input_pad_layout_pick(cfg_value("XCX_PAD_LAYOUT"), pad_east_a);
+    *map = input_map;
+    // Translate only this display copy; emitted inputs and the rebinding editor retain their canonical key IDs.
+    for (int i = 0; i < map->nkeys; i++) map->keys[i].key = (uint8_t)ikb_glyph_key(map->keys[i].key);
+    if (!connected && *source == GLYPH_SOURCE_PAD) *source = GLYPH_SOURCE_NONE;
+    plat_mutex_unlock(&lock);
 }
 
 void input_map_snapshot(InputMap *m) {

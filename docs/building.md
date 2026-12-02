@@ -4,7 +4,8 @@ Windows 10 or later, an x86-64 CPU with AVX2, and a GPU with Vulkan 1.3 and `VK_
 60 GB for the work folder. Extraction wants about 55 GB free while it runs and keeps about 35 GB afterwards.
 
 Players who only want to play can use the [installer](installer.md) instead: it builds the game on their machine
-without this toolchain.
+without this toolchain. To build a branch into a game the installer made, none of the toolchain below is needed either:
+git, the XCX-Setup folder and `tools/dev_build.py` are enough ([Dev builds in one command](#dev-builds-in-one-command)).
 
 ## Toolchain
 
@@ -90,14 +91,28 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    `--patches` builds in the frame-rate, resolution and other patch sets, switchable at run time. The link copies
    `SDL3.dll`, `libiconv-2.dll` and `libopus-0.dll` next to the exe.
 
-6. Prepare the shaders (once per build folder and translator). It needs `refs\MacNativeGames` (`tools\fetch_refs.sh`)
-   for the shared shader list:
+   To lift again and again into the same `generated\<ver>`, add `--emit-cache` to every lift: gen.py then emits only
+   the chunks whose inputs changed since the last lift with it, and keeps the rest. On 2.0.0 that is
+   about 1 s with nothing changed and 3-6 s after a patch edit, against a full lift of 18 s on a 16-core CPU (AMD
+   Ryzen 9 9950X3D) or 25 s on an 8-core one (Ryzen 7 7800X3D). Each module folder
+   gets `.emit-cache.json`, which keys every chunk on the generator's code, options and Python and numpy versions, the
+   module's bytes and function starts, the chunk's functions, and the patch sites and spin waits in its address range
+   with their set numbers. A chunk file changed or deleted since the last lift is emitted again. The output is the
+   same as a full lift's; a lift without the option emits everything, as before. Run one lift at a time per folder.
+
+6. Prepare the shaders (once per build folder and translator). The seed is every shader of the game's data archive
+   in its default variant, and each vertex shader also with the motion-vector translation and with vertex input 1 as
+   an unsigned integer, the variants play meets (`tools/shader_census.py` reads the archive; about 15 s for 12,813
+   shaders, 25,704 seed records, 25,346 distinct variants on 2.0.0); `xcx.exe --prepare-shaders` then translates it
+   (about a minute on a recent 8- or 16-core desktop):
 
    ```powershell
-   .venv-py314\Scripts\python tools\prepare_shaders.py build\<ver> --version <ver>
+   .venv-py314\Scripts\python tools\prepare_shaders.py build\<ver> --version <ver> --mvprev --attr 1=uint
    ```
 
-   Without this step the first launch compiles shaders and pipelines during play and stutters until the caches fill.
+   Without this step objects appear late the first time they come into view, while their shaders are translated in
+   play; with the seed written but not run (`--no-run`), the game translates it in the background at its next start
+   ([shaders.md](shaders.md)).
    The AMD driver keeps its pipeline cache per exe path and holds a limited amount: preparing another build folder can
    evict this one's. `xcx.exe --warm-shaders` rebuilds it from the shader cache.
 
@@ -108,7 +123,68 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    ```
 
 Settings live in `xcx.ini` next to `xcx.exe` ([xcx.ini.example](../xcx.ini.example) lists them). Saves go to
-`build\profile` for `v121` and `build\profile-<ver>` for other versions (`build_game.py --profile` changes it).
+`build\profile` for `v121` and `build\profile-<ver>` for other versions (`build_game.py --profile` changes it); a `profile` folder next to `xcx.exe`, `XCX_PROFILE_DIR` in `xcx.ini` or the environment, or `--profile` on
+the command line takes precedence, in that order from weakest to strongest).
+
+### Dev builds in one command
+
+`tools/dev_build.py` runs the lift and the compile in one go and keeps their output between runs, so a second run does
+only what changed: it skips the lift when its inputs and its output are what the last run recorded (and where gen.py
+has `--emit-cache`, a changed patch emits only its chunks again), and Ninja recompiles only the changed C. Each build
+writes `xcx-build.json` beside the exe: commit, branch, changed and new source files, build time, the exe's SHA-256.
+One build at a time per work folder; a second one waits.
+
+- **From a dev checkout**, step 5 for 2.0.0 in one command. It lifts `build\extracted\upd\exefs` (which
+  `tools\extract_xcx.py` writes) into `generated\upd` and builds `build\upd\xcx.exe` with MSYS2's clang, without an
+  execution profile:
+
+  ```powershell
+  .venv\Scripts\python tools\dev_build.py
+  ```
+
+- **Against a game folder the [installer](installer.md) made**, it builds what the installer's Lift and Compile steps
+  build there: the built-in and the mods' code cheats as patch sets (when they fail, it builds without them and says
+  so), the mod menu hook, the exe's default ExeFS, RomFS and profile in that folder. It compiles `runtime/` from the
+  checkout, where the installer links the release's runtime library. The work folder is
+  `build\dev\<folder name>-<hash>` (`gen`, `build`, `logs`). `--setup` takes llvm-mingw, the link dependencies, Ninja
+  and the DLLs from an unpacked XCX-Setup release folder, and builds with the checkout's execution profile, so a
+  checkout builds with nothing but git and the release; run the script with the release's own Python. `--install`
+  copies `xcx.exe`, `romfs-index.bin`, the cheat status, the DLLs and `xcx-build.json` into the game folder; on Windows
+  it needs `--setup`, the toolchain the folder's DLLs belong to. While that folder's game runs it stops before copying
+  anything, with the build done.
+
+  ```powershell
+  <XCX-Setup>\python\python.exe tools\dev_build.py --setup <XCX-Setup> --game <game folder> --install
+  ```
+
+  Back up `<game folder>\profile` before installing: with `--game` it is the exe's default profile, the install's
+  real save folder, and a branch that breaks saving can damage those saves. Only build branches you trust: the
+  branch's own Python (`tools/`, `recomp/`) and the exe it builds run with your rights. `--install` keeps the exe it
+  replaces as `xcx.exe.release` (`xcx.release` on Linux) unless it is a dev build itself: renaming it back restores the
+  release's exe, and the next setup run restores the rest (`romfs-index.bin`, the cheat status, the DLLs).
+
+  The release's shader translator stays in the folder, and a change to a runtime shader needs `tools\build_shaders.py`
+  (MSYS2's `glslc`) first. The setup's record of the install (`xcx-install.json`) is left alone: its exe hash no longer
+  matches, so the next setup run compiles the release's code again (the folder's `xcx-build.json` then still describes
+  the dev build; its `exe_sha256` no longer matches either).
+
+`--force-lift` lifts every chunk even when nothing looks changed, `--cpu x86-64-v2` builds for CPUs without AVX2 (the
+installer picks it by itself), and `--no-pgo` builds without the execution profile. For a cold build, delete
+`generated\upd` and `build\upd` (checkout) or the work folder (`--game`). On Linux the same commands, with
+`.venv/bin/python` and POSIX paths, build `xcx` with the system's clang, lld and Ninja, or with `--setup` the Linux
+release's toolchain and sysroot.
+
+On 2.0.0, on an 8-core and a 16-core CPU (AMD Ryzen 7 7800X3D, Ryzen 9 9950X3D):
+
+| Change | 8 cores | 16 cores |
+|---|---|---|
+| first build | 3.1 min | 2.2 min |
+| nothing changed | 1.3 s | 1.0 s |
+| one runtime file | 1.9 s | 1.6 s |
+| a patch edit, gen.py with `--emit-cache` | 9 s | 8 s |
+| a patch edit, gen.py without it (every chunk is lifted) | 32 s | 23 s |
+
+The first build is also what the installer spends on every change: it deletes its work after each run.
 
 ### Portable folder
 
@@ -117,12 +193,36 @@ your machines without MSYS2, Python or .NET. `romfs.bin` stays out unless you pa
 `romfs\` next to the exe or point `XCX_ROMFS` at its folder. Run `xcx.exe --prepare-shaders` once in the copied
 folder. The folder holds code and data derived from your game: for your own machines only.
 
+## Profile-guided build
+
+The Windows release compiles the game with an execution profile, as TotK Recomp does: `tools/data/pgo/pgo-upd.profdata.xz`
+and its training record `pgo-upd.json`. On a Ryzen 7 9800X3D it gave 4% more frames standing in NLA (a trained scene)
+and 9% walking a city of a 60-hour save it was not trained on. The profile holds run counts of the lifted functions,
+named by guest address, and no code or data of the game. It is the one game-derived file the repository and the
+packages carry, and `tools/check_content.py` lets it through only as an xz stream holding an LLVM indexed profile.
+
+Retrain when `recomp/` or the headers the generated C includes change (`make_release.py` warns when the profile's recomp
+tree differs; functions whose generated C changed compile without a profile):
+
+```sh
+# an instrumented build: xcx.exe adds its counts to build/<name>/pgo/default_<id>.profraw every minute and at exit
+.venv\Scripts\python tools\build_game.py --version upd --pgo gen --toolchain <llvm-mingw> --out build\pgogen ...
+# play the training scenes with that exe (scripted runs: --seconds and XCX_INPUT_SCRIPT), then merge and ship
+.venv\Scripts\python tools\pgo.py merge build\pgogen --version upd --toolchain <llvm-mingw>
+.venv\Scripts\python tools\pgo.py ship --version upd
+```
+
+`llvm-profdata` must come from the toolchain the instrumented build used. `build_game.py --pgo FILE` takes the
+`.profdata` or the shipped `.profdata.xz` and compiles the generated code at -O2; functions the training never entered
+are optimised for size.
+
 ## Linux (in progress)
 
 The runtime builds and runs on x86-64 Linux with a window, input and menu on SDL3 (`*_sdl.c`) in place of the Win32
 files (`*_win.c`); `runtime/platform/linux.c` implements `platform.h`. Status: the selftest and the probes pass; 1.2.1
 plays at 60 fps on RADV (RX 7800 XT) and NVIDIA (RTX 3060); 1.4.3 builds, probes and plays on RADV (RX 6600, and the
-Vega 7 of a Ryzen 5 4600G at about 34 fps). Long play sessions and the Steam Deck itself are not verified yet.
+Vega 7 of a Ryzen 5 4600G at about 34 fps). On a Steam Deck OLED it plays and holds 25-minute sessions
+([steam-deck.md](steam-deck.md)).
 
 Requirements:
 
@@ -141,8 +241,9 @@ Requirements:
 The steps are the Windows ones with POSIX paths: `.venv/bin/python` in place of `.venv\Scripts\python`, and `xcx` in
 place of `xcx.exe`. `build_game.py` takes clang, lld and Ninja from PATH (or the ones in `<dir>/bin` with
 `--toolchain <dir>`) and links against the system libraries, with `libstdc++` static and an `$ORIGIN` rpath;
-`build_hactool.py` builds `hactool` with make. `tools/prepare_shaders.py` reads the shader list from
-`refs/MacNativeGames` at `origin/HEAD`, which must be the pinned commit with its history (the list format changed later).
+`build_hactool.py` builds `hactool` with make. `tools/prepare_shaders.py` needs no shader list for XCX (the census is
+the seed); when `refs/MacNativeGames` is there, it reads that list at `origin/HEAD`, which must then be the pinned
+commit with its history (the list format changed later).
 
 Memory: on Windows the GPU imports guest memory and `GetWriteWatch` tracks the CPU's writes to it. On Linux,
 re-protecting imported memory invalidates the driver's userptr buffer on every submit (about 1.3 ms per 16 MiB on
@@ -162,6 +263,8 @@ Before a commit:
 - `python tools/check_content.py --staged`: nothing game-derived is staged. CI runs the same check;
   `git config core.hooksPath .githooks` runs it before each local commit and refuses pushes to `master` or `main`.
 - `build\<ver>\xcx.exe --selftest`: layout, dispatch table and host-function registry, without game files.
+- `python tests/test_hooks_gate_test.py`: every test hook is reached only behind `TEST_HOOKS_ON()`, so the hooks cost
+  nothing while off ([testing.md](testing.md)). `tools/build_game.py --no-test-hooks` builds without them.
 
 The lifter (`recomp/`) and the CPU headers (`runtime/cpu.h`, `runtime/simd.h`) are checked against Unicorn. Every lifter
 change passes these, all run with `.venv`:
@@ -177,7 +280,8 @@ change passes these, all run with `.venv`:
 | `tests\jumptables_check.py` | `recomp/jumptables.py` against a Unicorn oracle; must report 0 disagreements, on 1.4.3 too | yes |
 
 Runtime probes, each a mode of `xcx.exe` (the list is at the top of `runtime/main.c`): `--probe-kernel`,
-`--probe-vkexec`, `--probe-nvn-tex` and `--probe-shader` cover most runtime changes.
+`--probe-vkexec`, `--probe-nvn-tex` and `--probe-shader` cover most runtime changes. `--probe-cheats` checks the cheat
+format and interpreter ([cheats.md](cheats.md)).
 
 Shaders: `.venv-py314\Scripts\python tools\shader_census.py --version <ver> --translate` extracts every Maxwell shader
 to `build\<ver>\shaders\` and runs it through the translator and `spirv-val`; failure groups go to `failures.txt`.

@@ -52,6 +52,7 @@
 #include "nvn_hmap.h"
 #include "platform/platform.h"
 #include "tex.h"
+#include "vk_exec.h"
 
 #define LOG_ONCE(...) do { static volatile int32_t once_; if (!plat_xchg32(&once_, 1)) rt_log(__VA_ARGS__); } while (0)
 
@@ -618,12 +619,17 @@ PFN_vkCmdPushDescriptorSetKHR vk_pipeline_push_fn(void) { return ensure_init() ?
 PFN_vkCmdPushDescriptorSetWithTemplateKHR vk_pipeline_push_tpl_fn(void) { return ensure_init() && P.tpl ? P.tpl_push : NULL; }
 PFN_vkUpdateDescriptorSetWithTemplate vk_pipeline_update_tpl_fn(void) { return ensure_init() && P.tpl ? P.tpl_update : NULL; }
 
+// The pipeline table keys on the mode (GKey.indep), but the draws' memos (vk_exec_draw.c PM, PMT) key on the draw state
+// alone: when the mode changes they are forgotten, or a draw would keep the pipeline built for the other layout (the
+// probe's shared-layout draw would compare the independent pipeline with itself).
 int vk_pipeline_set_indep(int on) {
     if (!ensure_init()) return 0;
     plat_mutex_lock(&P.lock);
     int was = P.indep;
     P.indep = on && vk_caps.gpl;
+    int changed = P.indep != was;
     plat_mutex_unlock(&P.lock);
+    if (changed) vk_exec_draw_forget_pipelines();
     return was;
 }
 
@@ -2905,15 +2911,13 @@ static void lb_warm_prepared(const char *dir) {
 // cache key), the seed next to xcx.exe is translated on every core, then every prepared variant's stage library or
 // compute pipeline is built once into the driver's disk cache (lb_warm_prepared). No game runs.
 int vk_pipeline_prepare_shaders(void) {
+    gfx_shader_cache_clear_at_start();   // a Clear pressed in the menu, before this prepares again
     if (!ensure_init()) {
         fprintf(stderr, "prepare-shaders: no Vulkan device\n");
         return 1;
     }
-    char dir[PLAT_PATH_MAX * 2];
-    snprintf(dir, sizeof dir, "%s", P.cache_path);
-    char *cut = plat_last_sep(dir);
-    if (!cut) return 1;
-    *cut = 0;
+    char dir[PLAT_PATH_MAX * 2];   // the seed and the prepared list: beside xcx.exe (gfx_shader_seed_dir)
+    if (!gfx_shader_seed_dir(dir, sizeof dir)) return 1;
     int cpus = (int)plat_cpu_count();
     const char *pe = cfg_get("XCX_PREWARM_XLATE");   // no fixed default: half the CPUs, at most 16, when unset
     int procs = pe && *pe ? atoi(pe) : cpus / 2 > 16 ? 16 : cpus / 2;
@@ -2927,20 +2931,22 @@ int vk_pipeline_prepare_shaders(void) {
 // 1.8 s) and holds a limited amount: preparing another build dir evicted this one's libraries, and a library a draw
 // needed then took 40-220 ms in play instead of 0.2 ms. Seconds when the libraries are still there.
 int vk_pipeline_warm_shaders(void) {
+    gfx_shader_cache_clear_at_start();
     if (!ensure_init()) {
         fprintf(stderr, "warm-shaders: no Vulkan device\n");
         return 1;
     }
-    char dir[PLAT_PATH_MAX * 2];
-    snprintf(dir, sizeof dir, "%s", P.cache_path);
-    char *cut = plat_last_sep(dir);
-    if (!cut) return 1;
-    *cut = 0;
+    char dir[PLAT_PATH_MAX * 2];   // the seed and the prepared list: beside xcx.exe (gfx_shader_seed_dir)
+    if (!gfx_shader_seed_dir(dir, sizeof dir)) return 1;
     char prp[PLAT_PATH_MAX * 2 + 32];
     snprintf(prp, sizeof prp, "%s/shader-prepared.bin", dir);
     if (!plat_file_exists(prp)) {
         fprintf(stderr, "warm-shaders: no %s (tools/prepare_shaders.py writes it)\n", prp);
         return 1;
+    }
+    if (!gfx_shader_prepared_current(dir)) {   // another card or translator, or its translations gone: the caller then
+        fprintf(stderr, "warm-shaders: %s is not current; run --prepare-shaders\n", prp);   // runs --prepare-shaders
+        return 2;
     }
     lb_warm_prepared(dir);
     return 0;
@@ -2948,40 +2954,60 @@ int vk_pipeline_warm_shaders(void) {
 
 // ---- dynamic state
 
-void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s) {
+// The dynamic state of s into cb. prev: the state this function last recorded into cb, with nothing else setting
+// dynamic state since; only the commands whose values differ from it are recorded (NULL: all of them). Every graphics
+// pipeline of the replay is created with the same dynamic state list (P.dyn), and dynamic state survives binding a
+// pipeline that has it dynamic, so a pipeline bound in between does not count as a change. Each group below compares
+// exactly the fields its commands read.
+static void set_dynamic(VkCommandBuffer cb, const VkPipeState *s, const VkPipeState *prev) {
     if (!ensure_init()) return;
     const poly_st *pl = &s->poly;
     const ds_st *d = &s->ds;
+    const poly_st *ppl = prev ? &prev->poly : NULL;
+    const ds_st *pd = prev ? &prev->ds : NULL;
     // The front face maps unchanged: XCX sets the upper-left window origin, and the y-flipped viewport (y_flip) puts
     // NDC +y at row 0 as NVN does, so the framebuffer winding Vulkan tests is the one NVN tests (MacNativeGames passes
     // it to Metal unchanged; LAS Recomp exec.c mirrors it only for the lower-left origin).
     int front_cw = pl->front == NVN_FRONT_FACE_CW;
-    vkCmdSetCullMode(cb, (VkCullModeFlags)(pl->cull & 3));   // NVN_FACE_* has VkCullModeFlagBits' values
-    vkCmdSetFrontFace(cb, front_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
-    vkCmdSetPrimitiveTopology(cb, vk_pipeline_topology(s->prim));
-    vkCmdSetDepthTestEnable(cb, d->dt);
-    vkCmdSetDepthWriteEnable(cb, d->dw);
-    vkCmdSetDepthCompareOp(cb, compare_op(d->df));
-    vkCmdSetStencilTestEnable(cb, d->st);
-    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, stencil_op(d->fail_f), stencil_op(d->zpass_f), stencil_op(d->zfail_f),
-                      compare_op(d->sf_f));
-    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, stencil_op(d->fail_b), stencil_op(d->zpass_b), stencil_op(d->zfail_b),
-                      compare_op(d->sf_b));
+    if (!prev || ppl->cull != pl->cull) vkCmdSetCullMode(cb, (VkCullModeFlags)(pl->cull & 3));   // NVN_FACE_* has VkCullModeFlagBits' values
+    if (!prev || ppl->front != pl->front) vkCmdSetFrontFace(cb, front_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    if (!prev || prev->prim != s->prim) vkCmdSetPrimitiveTopology(cb, vk_pipeline_topology(s->prim));
+    if (!prev || pd->dt != d->dt) vkCmdSetDepthTestEnable(cb, d->dt);
+    if (!prev || pd->dw != d->dw) vkCmdSetDepthWriteEnable(cb, d->dw);
+    if (!prev || pd->df != d->df) vkCmdSetDepthCompareOp(cb, compare_op(d->df));
+    if (!prev || pd->st != d->st) vkCmdSetStencilTestEnable(cb, d->st);
+    if (!prev || pd->fail_f != d->fail_f || pd->zpass_f != d->zpass_f || pd->zfail_f != d->zfail_f || pd->sf_f != d->sf_f)
+        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, stencil_op(d->fail_f), stencil_op(d->zpass_f), stencil_op(d->zfail_f),
+                          compare_op(d->sf_f));
+    if (!prev || pd->fail_b != d->fail_b || pd->zpass_b != d->zpass_b || pd->zfail_b != d->zfail_b || pd->sf_b != d->sf_b)
+        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, stencil_op(d->fail_b), stencil_op(d->zpass_b), stencil_op(d->zfail_b),
+                          compare_op(d->sf_b));
     // NVN_POLYGON_OFFSET_ENABLE_* bit of the polygon mode in use: point 1, line 2, fill 4
     unsigned mode = pl->mode <= NVN_POLYGON_MODE_FILL ? pl->mode : NVN_POLYGON_MODE_FILL;
-    vkCmdSetDepthBiasEnable(cb, (pl->offset_en >> mode & 1) != 0);
-    vkCmdSetRasterizerDiscardEnable(cb, s->raster_discard != 0);
-    vkCmdSetPrimitiveRestartEnable(cb, s->prim_restart != 0);
-    if (P.dyn_vi && s->vs) {
+    if (!prev || ppl->offset_en != pl->offset_en || ppl->mode != pl->mode)
+        vkCmdSetDepthBiasEnable(cb, (pl->offset_en >> mode & 1) != 0);
+    if (!prev || prev->raster_discard != s->raster_discard) vkCmdSetRasterizerDiscardEnable(cb, s->raster_discard != 0);
+    if (!prev || prev->prim_restart != s->prim_restart) vkCmdSetPrimitiveRestartEnable(cb, s->prim_restart != 0);
+    // vertex_input reads the vertex shader's inputs, the attributes and the streams
+    if (P.dyn_vi && s->vs &&
+        (!prev || prev->vs != s->vs || memcmp(prev->vattr, s->vattr, sizeof s->vattr) ||
+         memcmp(prev->vstream, s->vstream, sizeof s->vstream))) {
         VtxInput v;
         vertex_input(s, &v);
         rec_vertex_input(P.set_vi, cb, v.n_bind, v.b, v.n_attr, v.a);
     }
-    if (P.dyn_clamp) rec_bool(P.set_clamp, cb, s->depth_clamp != 0);
-    if (P.dyn_poly) rec_polygon_mode(P.set_poly, cb, polygon_mode(pl->mode));
-    if (P.dyn_a2c) rec_bool((PFN_vkCmdSetDepthClampEnableEXT)P.set_a2c, cb, s->ms.a2c != 0);   // the same signature
+    if (P.dyn_clamp && (!prev || prev->depth_clamp != s->depth_clamp)) rec_bool(P.set_clamp, cb, s->depth_clamp != 0);
+    if (P.dyn_poly && (!prev || ppl->mode != pl->mode)) rec_polygon_mode(P.set_poly, cb, polygon_mode(pl->mode));
+    if (P.dyn_a2c && (!prev || prev->ms.a2c != s->ms.a2c))
+        rec_bool((PFN_vkCmdSetDepthClampEnableEXT)P.set_a2c, cb, s->ms.a2c != 0);   // the same signature
     int n = target_count(s);
     if (!n) return;
+    // the blend commands read the targets' formats, enables, equations and channel masks and the fragment shader's
+    // outputs (target_wmask)
+    if (prev && prev->fs == s->fs && !memcmp(&prev->color, &s->color, sizeof s->color) &&
+        !memcmp(&prev->chmask, &s->chmask, sizeof s->chmask) && !memcmp(prev->color_fmt, s->color_fmt, sizeof s->color_fmt) &&
+        !memcmp(prev->blend, s->blend, sizeof s->blend))
+        return;
     VkBool32 en[8];
     VkColorBlendEquationEXT eq[8];
     VkColorComponentFlags wm[8];
@@ -2995,6 +3021,12 @@ void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s) {
     if (P.dyn_blend_en) rec_blend_enable(P.set_blend_en, cb, 0, (uint32_t)n, en);
     if (P.dyn_blend_eq) rec_blend_equation(P.set_blend_eq, cb, 0, (uint32_t)n, eq);
     if (P.dyn_wmask) rec_write_mask(P.set_wmask, cb, 0, (uint32_t)n, wm);
+}
+
+void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s) { set_dynamic(cb, s, NULL); }
+
+void vk_pipeline_set_dynamic_delta(VkCommandBuffer cb, const VkPipeState *s, const VkPipeState *prev) {
+    set_dynamic(cb, s, prev);
 }
 
 // ---- statistics, persistence, teardown

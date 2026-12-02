@@ -27,123 +27,136 @@ static unsigned version;
 static PlatMutex set_lock = PLAT_MUTEX_INIT;   // cfg_set, cfg_reset, cfg_save
 static int save_ok = 1;                         // the last cfg_save_to wrote (or had nothing to write)
 
-// Every name the runtime reads (and the patch sets in generated/), without the prefix. A file key outside this list is
-// logged as unknown. A new variable goes here too, or its ini key logs a harmless "unknown key" line.
-static const char *const known[] = {
-    "AB", "APP_POOL", "ASSUME_FOCUS", "ASTC", "ASTC_TIME", "ASYNC_PREEMPT", "AUDIO", "AUDIO_OFF", "AUDIO_PREFILL_MS",
-    "BACKGROUND_WINDOW", "BIND_A", "BIND_B", "BIND_DOWN", "BIND_L", "BIND_LCLICK", "BIND_LEFT", "BIND_LSTICK_DOWN", "BIND_LSTICK_LEFT",
-    "BIND_LSTICK_RIGHT", "BIND_LSTICK_UP", "BIND_MINUS",
-    "BIND_PLUS", "BIND_R", "BIND_RCLICK", "BIND_RIGHT", "BIND_RSTICK_DOWN", "BIND_RSTICK_LEFT", "BIND_RSTICK_RIGHT", "BIND_RSTICK_UP",
-    "BIND_SKIP", "BIND_STATS", "BIND_UP", "BIND_X", "BIND_Y",
-    "BIND_ZL", "BIND_ZR", "BLOCK_VIEWS_3D", "BRIGHTNESS", "CLOTH_REALTIME", "CORE_DIAG", "CRIT", "CRIT_OUT", "CUTSCENE_30", "DESC_TEMPLATE", "DEVICE_PROFILE", "DLSS_JITTER", "DLSS_MASK", "DLSS_MASK_PX", "DLSS_MIPBIAS", "DLSS_MV", "DLSS_MVDEBUG", "DLSS_OBJMV", "DLSS_PRESET", "DUMP", "DUMP_BUF", "DUMP_DIR", "DUMP_LOG", "DUMP_ONLY",
-    "EXEFS", "FEEDBACK", "FIX_C0", "FIX_ZERO", "FLIGHT", "FLIGHT_AT", "FLIGHT_DIR", "FLIGHT_FRAMES", "FLIGHT_SPIKE_MS",
-    "FLIGHT_THUMBS", "FPS60", "FPS_LIMIT", "FREEZE_IDLE", "FREE_CORES", "FULLSCREEN", "GATHER_BIAS", "GPL", "GPL_DRAW_BUILD", "GPU",
-    "GPU_INDEX", "GPU_NAME", "HDR", "HDR_GAME_NITS", "HDR_HUE", "HDR_PEAK_NITS", "HDR_UI_NITS", "HIGHFPS_FIX", "INPUT", "INPUT_RECORD", "INPUT_SCRIPT", "LANG", "LIB_PREBUILD",
-    "LIB_PREBUILD_KEEP", "LIB_PREBUILD_THREADS", "LOCALE", "LOD_GUARD", "MEMORY", "MENU_LANG", "MENU_TEST",
-    "MENU_TEST_DIR", "MENU_TEST_SET", "MINIMAL_LAYOUT", "MIRROR_GAP", "MOTION", "MOUSE_SENS", "MOVIE_HOST", "MOVIE_PACE",
-    "MVOBJ_ALL", "MVOBJ_BANKS", "MVOBJ_CAMCUR", "MVOBJ_EQUAL", "MVOBJ_EXACT", "MVOBJ_EXEC", "MVOBJ_NOC4", "MVOBJ_ONLY", "MVOBJ_PALCUR", "MVOBJ_PALETTE", "MVOBJ_TIMES", "MVPREV_CHECK", "MVPREV_GROW", "MVPREV_SKIP", "MVPREV_TRUST", "MV_CHECK", "MV_SURVEY", "ONE_PER_CORE", "OPERATION_MODE", "OUTPUT_RES", "PAD_LAYOUT", "PATCH_OUTPUT", "PATCH_SCENE", "PAUSE_IN_BACKGROUND", "PERF_OVERLAY", "PERF_SLOW_MS", "PICTURE_FIT", "PIPELINE_CACHE", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_SYNC", "PIPE_WAIT",
-    "PREWARM_XLATE", "PROBE_MOVIE", "PROBE_MOVIE_SHOT", "PROFILE", "PROFILE_CHAINS", "PROFILE_DIR", "PROFILE_FRAMES",
-    "PROFILE_MAIN", "PROFILE_RENDER", "PUSH_SKIP", "PUSH_STAGE", "RDOC", "RDOC_DIR", "RDOC_DLL", "REALTIME", "REC_END", "REEXEC",
-    "RENDER_SCALE", "REPLAY_ASYNC", "RES_BUFFER",
-    "REPLAY_CHECK", "RESOLVE_CHECK", "ROMFS", "ROMFS_INDEX", "ROMFS_MMAP", "ROMFS_MODS", "ROMFS_PATCHES",
-    "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "SHADER_CACHE",
-    "SHADER_MEMO", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "SUBMIT_WAIT", "SPLIT_US", "SWKBD_ANSWER",
-    "SWKBD_TEST", "TEST_PREPARE_SHADERS", "TEX_ALIAS", "TEX_MEMO", "TIMER_1MS", "TRACE", "UBO_SNAPSHOT", "UI_FIT", "UPSCALER", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
-    "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VRAM_LIMIT", "VS_OUTS",
-    "WINDOW_SIZE", "XLATE", "XLATE_ID", "XLATE_KEEP", "XLATE_PROCS", "ZSTD_CHECK", "ZSTD_NATIVE",
-};
-
-// The xcx.ini section a key cfg_set may write goes to when the file lacks it (xcx.ini.example's sections).
-static const struct { const char *key, *section; } sections[] = {
-    {"FPS_LIMIT", "frame rate"}, {"FPS60", "frame rate"}, {"CUTSCENE_30", "frame rate"},
-    {"REALTIME", "frame rate"}, {"CLOTH_REALTIME", "frame rate"}, {"HIGHFPS_FIX", "frame rate"},
-    {"FULLSCREEN", "display"}, {"WINDOW_SIZE", "display"}, {"PERF_OVERLAY", "display"}, {"VK_PRESENT", "display"},
-    {"GPU_INDEX", "display"}, {"OUTPUT_RES", "display"}, {"RENDER_SCALE", "display"}, {"UPSCALER", "display"},
-    {"SHARPNESS", "display"}, {"BRIGHTNESS", "display"}, {"PICTURE_FIT", "display"},
-    {"HDR", "display"}, {"HDR_PEAK_NITS", "display"}, {"HDR_GAME_NITS", "display"}, {"HDR_UI_NITS", "display"},
-    {"HDR_HUE", "display"},
-    {"DEVICE_PROFILE", "display"},
-    {"MENU_LANG", "language"}, {"LANG", "language"}, {"OPERATION_MODE", "language"},
-    {"VOLUME", "audio"}, {"PAUSE_IN_BACKGROUND", "audio"},
-    {"MOTION", "input"}, {"RUMBLE_STRENGTH", "input"}, {"RUMBLE_CURVE", "input"}, {"RUMBLE_TRIGGERS", "input"},
-    {"PAD_LAYOUT", "input"}, {"MOUSE_SENS", "input"}, {"INPUT_RECORD", "input"},
-    {"BIND_A", "input"}, {"BIND_B", "input"}, {"BIND_X", "input"}, {"BIND_Y", "input"}, {"BIND_LCLICK", "input"},
-    {"BIND_RCLICK", "input"}, {"BIND_L", "input"}, {"BIND_R", "input"}, {"BIND_ZL", "input"}, {"BIND_ZR", "input"},
-    {"BIND_PLUS", "input"}, {"BIND_MINUS", "input"}, {"BIND_LEFT", "input"}, {"BIND_UP", "input"},
-    {"BIND_RIGHT", "input"}, {"BIND_DOWN", "input"}, {"BIND_LSTICK_LEFT", "input"}, {"BIND_LSTICK_UP", "input"},
-    {"BIND_LSTICK_RIGHT", "input"}, {"BIND_LSTICK_DOWN", "input"}, {"BIND_RSTICK_LEFT", "input"},
-    {"BIND_RSTICK_UP", "input"}, {"BIND_RSTICK_RIGHT", "input"}, {"BIND_RSTICK_DOWN", "input"},
-    {"ASYNC_PREEMPT", "performance"}, {"REPLAY_ASYNC", "performance"}, {"FREE_CORES", "performance"},
-    {"TIMER_1MS", "performance"}, {"PIPE_WAIT", "performance"}, {"PIPE_SKIP", "performance"},
-    {"LIB_PREBUILD", "performance"}, {"LIB_PREBUILD_THREADS", "performance"}, {"PIPE_PREBUILD", "performance"},
-    {"PREWARM_XLATE", "performance"}, {"GPL", "performance"}, {"ASTC", "performance"}, {"MEMORY", "performance"},
-    {"TEX_ALIAS", "performance"}, {"LOD_GUARD", "performance"}, {"FIX_C0", "performance"}, {"FIX_ZERO", "performance"},
-    {"BIND_SKIP", "performance"}, {"SHADER_MEMO", "performance"}, {"PIPE_MEMO", "performance"}, {"TEX_MEMO", "performance"}, {"DESC_TEMPLATE", "performance"},
-    {"PUSH_SKIP", "performance"}, {"SPLIT_DRAWS", "performance"}, {"SPLIT_US", "performance"}, {"VK_VALIDATION", "performance"},
-    {"VK_DYN_VERTEX", "performance"}, {"VK_DYN_A2C", "performance"}, {"VK_SUBGROUP_PIN", "performance"},
-    {"TRACE", "diagnostics"}, {"FLIGHT", "diagnostics"}, {"FLIGHT_SPIKE_MS", "diagnostics"},
-};
-
-// The settings the menu shows: the value in effect when the key is unset, and what the key accepts. The only place a
-// default lives: consumers read cfg_value / cfg_int / cfg_double / cfg_bool. A row with an empty default has no fixed
-// value (it depends on the machine); its consumer reads cfg_get and keeps an "unset" branch.
+// The settings table: every name the runtime reads, the xcx.ini section of those the menu or a save may write, and
+// for each setting the menu shows its default, its values and whether it applies at once. The rows live in
+// runtime/cfg_rows/<area>.inc, one file per area or feature (runtime/cfg_rows/README.md), so two changes that add
+// settings touch different files. tools/build_game.py writes cfg_rows_list.h, an #include of every such file in
+// file-name order, beside the build's other generated headers (tools/cfg_rows.py).
+//   CFG_KEY(key)                                   a name the runtime reads; a file key outside the table is logged
+//                                                  as unknown
+//   CFG_INI(key, section)                          also has an xcx.ini section, but no menu row (the bind_ keys)
+//   CFG_ROW(key, section, default, values, live)   a setting the menu shows; section NULL: none
+// Keys are upper-case, without the prefix. tests/cfg_rows_test.py fails when two rows claim one key or a key the
+// runtime reads has no row.
+//
+// The section is where cfg_set writes a key the file lacks (xcx.ini.example's sections, which follow the F1 menu's
+// tabs). Files laid out before that (frame rate rows in [frame rate], graphics rows in [display], languages in
+// [language], cheats in [cheats]) need nothing: sections only group, and cfg_save_to puts a missing key after its
+// commented example line wherever the file has it, so such a file grows in its own layout.
+//
+// The default is the only place one lives: consumers read cfg_value / cfg_int / cfg_double / cfg_bool. A row with an
+// empty default has no fixed value (it depends on the machine); its consumer reads cfg_get and keeps an "unset" branch.
 #define LIVE 1
 #define RESTART 0
-static const CfgMeta metas[] = {
-    // Screen
-    {"FULLSCREEN", "0", "0|1", LIVE}, {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
-    {"VK_PRESENT", "mailbox", "mailbox|fifo|immediate", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
-    {"PERF_OVERLAY", "off", "off|fps|full", LIVE},
-    {"OUTPUT_RES", "1920x1080", NULL, RESTART}, {"RENDER_SCALE", "game", "game|50|67|75|100", RESTART},
-    {"UPSCALER", "fsr", "fsr|bilinear|dlss", LIVE}, {"SHARPNESS", "80", "0..100", LIVE},
-    {"BRIGHTNESS", "100", "40..120", LIVE},
-    {"PICTURE_FIT", "keep", "keep|stretch", LIVE},
-    // HDR output (vk_hdr.c): on at start (the tonemap shader is swapped as shaders load); the nits apply at once
-    {"HDR", "0", "0|1", RESTART}, {"HDR_PEAK_NITS", "1000", "400..10000", LIVE}, {"HDR_GAME_NITS", "203", "80..500", LIVE},
-    {"HDR_UI_NITS", "203", "80..500", LIVE}, {"HDR_HUE", "50", "0..100", LIVE},
-    {"DEVICE_PROFILE", "auto", "auto|desktop|deck", RESTART},
-    // Game
-    {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|display", LIVE}, {"FPS60", "1", "0|1", LIVE},
-    {"CUTSCENE_30", "1", "1|mixed|0", RESTART},
-    {"REALTIME", "1", "0|1", RESTART}, {"CLOTH_REALTIME", "1", "0|1", RESTART},
-    {"HIGHFPS_FIX", "1", "0|1", RESTART},
-    {"LANG", "", "ja|en-US|fr|de|it|es|zh-CN|ko|nl|pt|ru|zh-TW|en-GB|fr-CA|es-419|zh-Hans|zh-Hant|pt-BR", RESTART},
-    {"OPERATION_MODE", "docked", "docked|handheld", RESTART},
-    // Sound, Controls, Menu
-    {"VOLUME", "100", "0..100", LIVE}, {"PAUSE_IN_BACKGROUND", "0", "0|1", RESTART},
-    {"MOTION", "1", "0|1", LIVE}, {"RUMBLE_STRENGTH", "130", "0..300", LIVE}, {"RUMBLE_CURVE", "0.6", "0.2..1.5", LIVE},
-    {"RUMBLE_TRIGGERS", "0", "0|1", LIVE}, {"PAD_LAYOUT", "auto", "auto|nintendo|xbox", LIVE},
-    {"MOUSE_SENS", "1", "0..10", LIVE},
-    {"MENU_LANG", "", "en|ru", LIVE},
-    // Advanced: scheduling
-    {"ASYNC_PREEMPT", "1", "0|1|2", RESTART}, {"REPLAY_ASYNC", "0", "0|1", RESTART},
-    {"FREE_CORES", "0", "0|1", RESTART}, {"TIMER_1MS", "1", "0|1", RESTART},
-    // shaders and pipelines
-    {"PIPE_WAIT", "default", "default|draw", RESTART}, {"PIPE_SKIP", "fullscreen", "strict|any|fullscreen", RESTART},
-    {"LIB_PREBUILD", "1", "0|1", RESTART}, {"LIB_PREBUILD_THREADS", "", "1..64", RESTART},
-    {"PIPE_PREBUILD", "1", "0|1", RESTART}, {"PREWARM_XLATE", "", "1..64", RESTART}, {"GPL", "", "0|1", RESTART},
-    // textures and memory
-    {"ASTC", "auto", "auto|gpu|native|cpu", RESTART}, {"MEMORY", "auto", "auto|import|mirror|verify", RESTART},
-    {"TEX_ALIAS", "1", "0|1", RESTART}, {"ZSTD_NATIVE", "1", "0|1", RESTART}, {"ZSTD_CHECK", "0", "0|1", RESTART},
-    // render fixes
-    {"LOD_GUARD", "1", "0|1", RESTART}, {"SUBMIT_WAIT", "0", "0|1", RESTART}, {"FIX_C0", "1", "0|1", RESTART}, {"FIX_ZERO", "1", "0|1", RESTART},
-    {"BIND_SKIP", "1", "0|1", RESTART}, {"SHADER_MEMO", "1", "0|1", RESTART}, {"PIPE_MEMO", "1", "0|1", RESTART}, {"TEX_MEMO", "1", "0|1", RESTART},
-    {"DESC_TEMPLATE", "1", "0|1", RESTART},
-    {"PUSH_SKIP", "1", "0|1", RESTART}, {"SPLIT_DRAWS", "64", "0..1000", RESTART},
-    {"SPLIT_US", "1000", "0..20000", RESTART},
-    // Vulkan
-    {"VK_VALIDATION", "0", "0|1", RESTART}, {"VK_DYN_VERTEX", "", "0|1", RESTART},
-    {"VK_DYN_A2C", "", "0|1", RESTART},
-    {"VK_SUBGROUP_PIN", "1", "0|1", RESTART},
-    // diagnostics
-    {"TRACE", "", NULL, RESTART}, {"FLIGHT", "0", "0|1", RESTART}, {"FLIGHT_SPIKE_MS", "100", "0..60000", RESTART},
-    {"INPUT_RECORD", "", NULL, RESTART},
+
+#define CFG_KEY(k) k,
+#define CFG_INI(k, s) k,
+#define CFG_ROW(k, s, d, v, l) k,
+static const char *const known[] = {
+#include "cfg_rows_list.h"
 };
+#undef CFG_KEY
+#undef CFG_INI
+#undef CFG_ROW
+
+#define CFG_KEY(k)
+#define CFG_INI(k, s) {k, s},
+#define CFG_ROW(k, s, d, v, l) {k, s},
+static const struct { const char *key, *section; } sections[] = {
+#include "cfg_rows_list.h"
+};
+#undef CFG_KEY
+#undef CFG_INI
+#undef CFG_ROW
+
+#define CFG_KEY(k)
+#define CFG_INI(k, s)
+#define CFG_ROW(k, s, d, v, l) {k, d, v, l},
+static const CfgMeta metas[] = {
+#include "cfg_rows_list.h"
+};
+#undef CFG_KEY
+#undef CFG_INI
+#undef CFG_ROW
 
 static int is_known(const char *key) {
     for (size_t i = 0; i < sizeof known / sizeof *known; i++)
         if (!strcmp(known[i], key)) return 1;
     return 0;
+}
+
+static char *norm_key(char *key);
+
+int cfg_known(const char *name) {
+    char key[64];
+    if (!name || strlen(name) >= sizeof key) return 0;
+    snprintf(key, sizeof key, "%s", name);
+    return is_known(norm_key(key));
+}
+
+// ---- command-line settings: --set KEY=VALUE, --fullscreen, --windowed ----------------------------------------------
+// Each becomes the environment variable XCX_<KEY>, so it has the environment's priority everywhere (over xcx.ini, the
+// device profile and the table; the menu greys it out) and a re-run of the process (memory.c reexec_or_fail) inherits
+// it. Runs before mem_init: no heap use here beyond what setenv itself takes.
+#define CMDLINE_MAX 64
+static char cmdline_names[CMDLINE_MAX][96];   // "XCX_KEY=VALUE" (value cut), for cfg_init's log
+static int n_cmdline;
+
+static int cmdline_set(const char *assignment, const char *flag) {
+    const char *eq = strchr(assignment, '=');
+    char key[64], var[80];
+    size_t kl = eq ? (size_t)(eq - assignment) : 0;
+    if (!eq || !kl || kl >= sizeof key) {
+        fprintf(stderr, "%s: expected KEY=VALUE (a key of xcx.ini, as in xcx.ini.example), not '%s'\n", flag, assignment);
+        return 0;
+    }
+    memcpy(key, assignment, kl);
+    key[kl] = 0;
+    char *k = norm_key(key);
+    if (!is_known(k)) {
+        fprintf(stderr, "%s: unknown setting '%.*s': the keys are those of xcx.ini (xcx.ini.example, docs/controls.md)\n",
+                flag, (int)kl, assignment);
+        return 0;
+    }
+    if (!eq[1]) {   // Windows removes a variable set to "", so an empty value could not mean the same on both
+        fprintf(stderr, "%s: %s needs a value; leave the option out to keep xcx.ini's\n", flag, k);
+        return 0;
+    }
+    snprintf(var, sizeof var, PREFIX "%s", k);
+    if (!plat_setenv(var, eq + 1)) {
+        fprintf(stderr, "%s: cannot set %s\n", flag, var);
+        return 0;
+    }
+    if (n_cmdline < CMDLINE_MAX) snprintf(cmdline_names[n_cmdline++], sizeof *cmdline_names, "%s=%s", var, eq + 1);
+    return 1;
+}
+
+int cfg_args(int *argc, char **argv) {
+    int out = 1;
+    for (int i = 1; i < *argc; i++) {
+        const char *a = argv[i];
+        int ok = 1;
+        if (!strcmp(a, "--set")) {
+            if (i + 1 == *argc) {
+                fprintf(stderr, "--set: expected KEY=VALUE after it\n");
+                return 0;
+            }
+            ok = cmdline_set(argv[++i], "--set");
+        } else if (!strncmp(a, "--set=", 6)) {
+            ok = cmdline_set(a + 6, "--set");
+        } else if (!strcmp(a, "--fullscreen")) {
+            ok = cmdline_set("FULLSCREEN=1", a);
+        } else if (!strcmp(a, "--windowed")) {
+            ok = cmdline_set("FULLSCREEN=0", a);
+        } else {
+            argv[out++] = argv[i];
+            continue;
+        }
+        if (!ok) return 0;
+    }
+    argv[out] = NULL;
+    *argc = out;
+    return 1;
 }
 
 static void clear(void) {
@@ -214,7 +227,9 @@ int cfg_load(const char *path) {
 // The Steam Deck (LCD Jupiter, OLED Galileo; 1280x800, 16:10, 4 Zen 2 cores, RDNA 2 with 8 CUs sharing 16 GB): the game
 // at 1280x720 with its own 5/6 scene, letterboxed in the 16:10 screen (XCX_PICTURE_FIT) until the game draws 16:10
 // itself; fullscreen and vsync, as gamescope composes Game Mode; 40 fps, which divides 40 Hz (and 120 Hz on the OLED).
-// Starting points to replace with measured ones (docs/tester-guide.md, Steam Deck).
+// Measured on an OLED (docs/steam-deck.md): with these values alone the game thread's CPU work holds the Deck to
+// about 37 fps in the open and 33 in New Los Angeles, under the 40 limit; with REPLAY_ASYNC on it holds 40 in both,
+// which the doc recommends.
 static const struct { const char *key, *value; } DECK[] = {
     {"FULLSCREEN", "1"}, {"WINDOW_SIZE", "1280x800"}, {"OUTPUT_RES", "1280x720"}, {"RENDER_SCALE", "game"},
     {"VK_PRESENT", "fifo"}, {"FPS_LIMIT", "40"},
@@ -527,20 +542,24 @@ int cfg_save_to(const char *path) {
             replace[last] = e;
             continue;
         }
+        // after the key's commented example line: the one in its section, else one anywhere (a file laid out in an
+        // older version of the example keeps its layout); else at the end of its section; else (-1) a new section
         const char *want = section_of(entries[e].key);
-        int in = 0, example = -1, tail = -1;
-        for (int i = 0; i < nl && want; i++) {
+        int in = 0, example = -1, elsewhere = -1, tail = -1;
+        for (int i = 0; i < nl; i++) {
             line_text(&lines[i], i == 0, t, sizeof t);
             if (line_section(t, sec, sizeof sec)) {
-                in = !strcmp(sec, want);
+                in = want && !strcmp(sec, want);
                 if (in) tail = i;
                 continue;
             }
-            if (!in) continue;
-            if (*t) tail = i;
-            if (line_key(t, 1, k, sizeof k) && !strcmp(k, entries[e].key)) example = i;
+            if (in && *t) tail = i;
+            if (line_key(t, 1, k, sizeof k) && !strcmp(k, entries[e].key)) {
+                if (in) example = i;
+                else if (elsewhere < 0) elsewhere = i;
+            }
         }
-        after_key[e] = example >= 0 ? example : tail;
+        after_key[e] = example >= 0 ? example : elsewhere >= 0 ? elsewhere : tail;
     }
     Out o = {0};
     for (int i = 0; i < nl; i++) {
@@ -608,6 +627,15 @@ static char ini_path[1024];
 
 static int find_ini(void) {
     if (ini_path[0]) return 1;
+    // Test hook (test_hooks.h): XCX_INI=<file> reads and writes that file instead, so an unattended test that changes
+    // settings leaves the player's xcx.ini alone. From the environment, as every test key is.
+#ifndef XCX_NO_TEST_HOOKS
+    const char *over = getenv("XCX_INI");
+    if (over && *over && strcmp(over, "0")) {   // set as every test key is (test_hooks.c test_key_set)
+        snprintf(ini_path, sizeof ini_path, "%s", over);
+        return 1;
+    }
+#endif
     // Managed builds never write settings beside the private executable.
     const char *state = getenv("KORRI_XENO_STATE");
     if (!state || state[0] != '/' || strlen(state) > 240)
@@ -617,7 +645,18 @@ static int find_ini(void) {
     return 1;
 }
 
+static int saves_held;
+
+void cfg_hold_saves(void) { __atomic_store_n(&saves_held, 1, __ATOMIC_RELEASE); }
+int cfg_saves_held(void) { return __atomic_load_n(&saves_held, __ATOMIC_ACQUIRE); }
+
 int cfg_save(void) {
+    if (cfg_saves_held()) {
+        static int logged;
+        if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+            rt_log("cfg: test hooks on without XCX_INI: settings changes hold for this run, xcx.ini is not written");
+        return 1;
+    }
     if (find_ini()) return cfg_save_to(ini_path);
     __atomic_store_n(&save_ok, 0, __ATOMIC_RELEASE);
     return 0;
@@ -638,6 +677,7 @@ static void load_ini(void) {
 }
 
 void cfg_init(void) {
+    for (int i = 0; i < n_cmdline; i++) rt_log("cfg: %s from the command line (environment priority)", cmdline_names[i]);
     load_ini();
     if (profile_of())
         rt_log("cfg: device profile Steam Deck: defaults for the keys xcx.ini does not set (XCX_DEVICE_PROFILE=desktop "

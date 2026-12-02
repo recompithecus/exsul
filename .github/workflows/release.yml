@@ -1,5 +1,7 @@
 # Builds the release packages with no game files and checks them on a second runner; a version tag also makes a draft
-# release, which a person publishes after the local steps in docs/installer.md ("Making a release"). Never run
+# release, which a person publishes after the local steps in docs/installer.md ("Making a release"). A test tag
+# (test-<name>) or a run started by hand only builds and checks: the packages are the run's artifacts, named after the
+# tag, for a reporter to try a fix. Never run
 # make_release.py --prove here: it reads generated/upd and build/extracted/upd, which are game-derived and stay local.
 name: Release
 
@@ -7,6 +9,7 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
+      - "test-*"
   workflow_dispatch:
 
 permissions:
@@ -22,7 +25,8 @@ jobs:
       - id: version
         run: |
           version=$(cat VERSION)
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          case "$GITHUB_REF_NAME" in test-*) [ "$GITHUB_REF_TYPE" = tag ] && version=$GITHUB_REF_NAME ;; esac
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match VERSION $version"
             exit 1
           fi
@@ -60,6 +64,7 @@ jobs:
           path: build/release/${{ env.PACKAGE }}
           if-no-files-found: error
           compression-level: 0
+          retention-days: 7
 
   linux:
     needs: version
@@ -67,6 +72,7 @@ jobs:
     timeout-minutes: 120
     env:
       PACKAGE: XCX-Setup-${{ needs.version.outputs.version }}-linux.AppImage
+      TARBALL: XCX-Setup-${{ needs.version.outputs.version }}-linux.tar.gz
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -85,13 +91,21 @@ jobs:
       - run: sudo apt-get install -y make pkg-config
       - run: >-
           xvfb-run -a python tools/make_release_linux.py --out build/release/XCX-Setup-linux
-          --appimage build/release/${{ env.PACKAGE }}
+          --appimage build/release/${{ env.PACKAGE }} --tarball build/release/${{ env.TARBALL }}
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.PACKAGE }}
           path: build/release/${{ env.PACKAGE }}
           if-no-files-found: error
           compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.TARBALL }}
+          path: build/release/${{ env.TARBALL }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
   # A fresh runner with none of the build's toolchain: each package unpacks and passes the check-only installer pass.
   verify:
@@ -105,6 +119,9 @@ jobs:
             wrapper: ""
           - runner: ubuntu-24.04
             package: XCX-Setup-${{ needs.version.outputs.version }}-linux.AppImage
+            wrapper: xvfb-run -a
+          - runner: ubuntu-24.04
+            package: XCX-Setup-${{ needs.version.outputs.version }}-linux.tar.gz
             wrapper: xvfb-run -a
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -121,7 +138,7 @@ jobs:
       - run: ${{ matrix.wrapper }} python tools/check_release.py dist/${{ matrix.package }}
 
   draft:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: [version, verify]
     runs-on: ubuntu-24.04
     permissions:
