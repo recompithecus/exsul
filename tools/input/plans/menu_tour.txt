@@ -1,0 +1,29 @@
+# A tour of the F1 menu: each tab opened and pictured once a save has loaded (all but Cheats, which shows only with
+# cheats on), then the game quits.
+#   python tools/run_game.py <build> --plan tools/input/plans/menu_tour.txt --fast-title \
+#       --expect "menu: test step 7/7 mods" --reject "plan line not understood"
+title Menu tour
+nomenu
+world 3
+step display The Display tab
+tab display
+shot tab
+step graphics The Graphics tab
+tab graphics
+shot tab
+step game The Game tab
+tab game
+shot tab
+step sound The Sound tab
+tab sound
+shot tab
+step controls The Controls tab
+tab controls
+shot tab
+step advanced The Advanced tab
+tab advanced
+shot tab
+step mods The Mods tab
+tab mods
+shot tab
+close

@@ -23,6 +23,21 @@ void rt_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rt_vlogf(const char *fmt, va_list ap);
 void rt_log_raw(const char *p, size_t n);
 const char *rt_log_path(void);                  // the log file, NULL when this run writes none
+// The calling thread prefers the fast cores of a hybrid CPU (plat_thread_prefer_fast_cores) unless XCX_FAST_CORES=0.
+// The guest threads, the present thread and the replay thread call it as they start; the shader and pipeline workers
+// keep every core. The first call logs what it found.
+void rt_fast_cores(void);
+// Where a crash report goes: crash.txt beside the log (logs\crash.txt in a game run); NULL when unknown. main.c's
+// crash handler and rt_fatal write it: the report of the log (the fault, the lifted function, guest registers and
+// call chain, host frames) and the log's last lines before it. Each crash moves the earlier reports on to crash.1.txt ..
+// crash.<RT_CRASH_KEEP - 1>.txt (the oldest is dropped).
+const char *rt_crash_report_path(void);
+#define RT_CRASH_KEEP 8
+// The path of the i-th report, newest first: 0 crash.txt, 1 crash.1.txt, ...; 0 when there is no crash folder.
+int rt_crash_report_nth(int i, char *out, size_t cap);
+// rt_fatal's report (main.c): msg, the guest state of the calling thread and its host frames, to the log and the crash
+// report; ends the process with exit code 70.
+_Noreturn void rt_crash_fatal(const char *msg);
 enum { RT_TRACE_SVC = 1, RT_TRACE_HOSTCALL = 2, RT_TRACE_IPC = 4, RT_TRACE_FS = 8, RT_TRACE_GFX = 16, RT_TRACE_PERF = 32,
        RT_TRACE_SCHED = 64, RT_TRACE_AUDIO = 128, RT_TRACE_PRESENT = 256 };
 extern unsigned rt_trace;                       // from XCX_TRACE=svc,host,ipc,fs,gfx,perf,sched,audio,present (or all)
@@ -65,6 +80,8 @@ void perf_set_overlay(int mode);
 int perf_gpu_timing(void);                      // GPU timestamps wanted: XCX_TRACE=perf or the full overlay
 void perf_gpu_busy(uint64_t ns);                // GPU busy time of a timed submission part (vk_sync.c, any thread)
 uint64_t perf_gpu_busy_total(void);             // its running total (the overlay's GPU time per frame)
+void perf_present_gpu(uint64_t ns);             // GPU time of one present command buffer (gfx_present.c)
+uint64_t perf_present_gpu_total(void);          // its running total (the overlay's present time per frame)
 #define RT_RESULT(module, desc) ((uint32_t)(module) | ((uint32_t)(desc) << 9))
 void rt_sha256(const void *p, size_t n, uint8_t out[32]);   // BCrypt; fatal if the provider fails
 
@@ -161,8 +178,32 @@ int mem_frozen(uint64_t a);                                // the 2 MiB region o
                                                            // since its freeze
 void mem_thaw(uint64_t a, uint64_t n);                     // makes the frozen regions over [a, a+n) writable again;
                                                            // before a kernel write (file read) into guest memory
+uint32_t mem_unmapped(uint64_t a, uint64_t n, uint32_t *seen);
+                                                           // 1 when pages of [a, a+n) were decommitted (heap shrink,
+                                                           // UnmapPhysicalMemory, stack moves) or made read-only or
+                                                           // no-access since *seen (0: never asked), then *seen = now
 void mem_freeze_stats(uint64_t *frozen, uint64_t *freezes, uint64_t *fault_thaws, uint64_t *other_thaws);
                                                            // regions frozen now; freezes and thaws since the last call
+// Copy-on-write snapshots (memory.c, "copy-on-write blocks"): the async replay reads guest memory as of a submission.
+// Submissions are numbered by mem_cow_begin. A block protected at submission p and written at q keeps a copy of its
+// bytes valid for submissions p..q until the replay is done with q.
+void mem_cow_init(int blk_shift, uint64_t arena_bytes);   // 0 arena: off
+int mem_cow_on(void);
+int mem_cow_blk_shift(void);
+uint64_t mem_cow_arena_bytes(void);
+uint32_t mem_cow_begin(void);                              // game thread, at a submit: its number; holds the lock
+void mem_cow_protect(uint64_t lo, uint64_t hi);            // between begin and end: the whole blocks of [lo, hi)
+void mem_cow_end(void);                                    // releases idle regions, drops the lock
+void mem_cow_done(uint32_t s);                             // replay: submission s recorded; its copies may go
+// Replay, recording submission s: n bytes at a (inside one block) as of s into dst. Returns 2 when they came from a
+// saved copy, 1 from a block still protected since s or earlier, 0 live (not protected: as before, read late).
+// *when is the plat_now_ns time the bytes are from: the save's, else now.
+int mem_cow_read(uint64_t a, uint64_t n, uint32_t s, void *dst, uint64_t *when);
+uint64_t mem_cow_oldest(void);                             // the plat_now_ns time of the oldest saved copy held, else now
+void mem_cow_stats(uint64_t out[15]);                      // protects, faults, saves, overflows, releases, protected
+                                                           // blocks now, saves held now, fault ns; protect pass: lock
+                                                           // wait, state and protect ns, protect calls, state calls,
+                                                           // the longest pass ns; blocks skipped in a thaw hold; since the last call
 void mem_kernel_free(void *p, uint64_t size);              // TLR/TLS reuse after thread exit
 
 // ---- modules (loader.c)
@@ -246,6 +287,8 @@ void account_uid(uint64_t out[2]);                         // the local user's n
 void movie_tick(Cpu *c);                                   // at every present, on the presenting guest thread: hands
                                                            // decoded movie frames over when due, signals their events
 int movie_playing(void);                                   // a pre-rendered movie plays (ov_movie.c)
+void voice_lang_init(void);                               // after rt_patches_init: the voice patch sets of XCX_VOICE_LANG
+void voice_lang_tick(void);                               // at every present: XCX_VOICE_LANG sets the game's voice option
 // ---- game resolution (resolution.c): XCX_OUTPUT_RES, XCX_RENDER_SCALE
 uint64_t res_heap_extra_bytes(void);                       // added to the application pool (mem_init), 2 MiB steps
 uint64_t res_heap_extra_kib(void);                         // added to the HeapDef texture heap and its parent; 0 = none
@@ -259,17 +302,39 @@ void res_sizes(unsigned out[2], unsigned scene[2]);      // the output and scene
 // ---- code patches (patches.c) and the frame step (frame_rate.c)
 void rt_patches_init(void);                                // after ldr_load: switches from the environment, the patch
                                                            // page committed; logs the sets
+void rt_aniso_init(void);                                   // after patches: initializes the anisotropic filtering level
+void rt_aniso_update(void);                                 // at every present: applies a changed live menu setting
 int rt_patch_set(const char *name);                        // index of a set of generated patches.h, -1 if absent
 int rt_patch_enabled(int set);                             // the set is on (0 for -1)
 void rt_patch_disable(int set);                            // before the guest starts: a set needs another that is off
 void rt_patch_switch(int set, int on);                     // at run time (live settings): each site takes the new code
                                                            // the next time it runs
 void *rt_patch_page(void);                                 // the page the patched code reads (NULL without the table)
+void rt_grass_init(void);                                  // after rt_patches_init: XCX_GRASS_DISTANCE (grass.c)
+void rt_grass_update(void);                                // at every present: applies a changed grass distance
+int rt_grass_available(void);                              // the grass patch set exists (the 2.0.0 update)
+void rt_objlod_update(void);                               // at every present: XCX_OBJECT_LOD_RANGE (objlod.c)
+int rt_objlod_available(void);                             // the 2.0.0 update's map object settings were found
+// the automatic object detail range (objlod.c): its state for the menu; 0 when Auto is not in effect
+int rt_objlod_status(float *now_m, float *max_m, float *busy_ms, float *budget_ms);
+uint64_t perf_last_frame(uint64_t *interval_ns, uint64_t *pace_ns);   // perf.c: the last frame's interval and pacing wait
+void rt_crowd_init(void);                                  // after rt_patches_init: XCX_CROWD_DISTANCE (crowd.c)
+void rt_crowd_update(void);                                // at every present: applies a changed crowd distance
+int rt_crowd_available(void);                              // the crowd patch set exists (the 2.0.0 update)
+// The Effects rows can apply on this game build (the 2.0.0 update; vk_exec_draw.c): the menu grays them otherwise, and
+// the depth of field stays off whatever xcx.ini or the environment says (vk_bokeh.c read_setting).
+int rt_effects_available(void);
 void frame_step_init(void);                                // after rt_patches_init: the real-time step's first value
 int frame_step_realtime(void);                             // the real-time step is on: presents ignore the interval
 int frame_rate_paced(void);                                // XCX: the game runs at the frame limit (frame_rate.c)
 uint64_t frame_step_cap_ns(void);                          // with the real-time step: the shortest frame in ns
 double frame_step_limit_hz(void);                         // the frame rate the limit gives (overlay); 0 unknown
+// Restarts the game (the F1 Mods tab's Restart now): starts a copy that waits for this process to end, then closes
+// the window as Quit game does. 0 when the copy could not be started (nothing is closed then). Runs once: later
+// calls do nothing and return 1.
+int rt_restart_game(void);
+// 1 once rt_restart_game has started the copy (the Restart buttons are disabled from then on).
+int rt_restart_started(void);
 int64_t frame_step_world_us(void);                         // game time since the loaded save's first frame, -1 before
                                                            // (XCX_FPS_LIMIT, live)
 uint64_t frame_step_ticks(void);                           // game time since the first present in 60 Hz ticks (input scripts)
@@ -285,6 +350,13 @@ int rt_knob_n(const char *name, int def);
 #define RT_KNOB_ON(mode) ((mode) == 2 ? rt_ab() : (mode))
 void frame_step_present(uint64_t display_ns, int interval); // nvnQueuePresentTexture: the frame's display time and
                                                            // present interval (60 Hz ticks)
+// ---- day length (day_length.c): XCX_DAY_LENGTH, the game clock's speed
+void rt_day_length_update(void);                           // every present
+int rt_day_length_state(void);                             // 0 not this game build, 2 the clock didn't read as one, 1 on
+double rt_day_length_hours(void);                          // the time of day in hours [0, 24), -1 without the clock
+void rt_dawn_dusk_init(void);                              // after rt_patches_init: its four sets off, page neutral
+void rt_dawn_dusk_update(void);                            // every present: Dawn and dusk, Night darkness (dawn_dusk.c)
+
 // ---- boot (boot.c, main.c)
 typedef struct { const char *exefs, *romfs, *profile; int boot; double seconds; const char *shot, *gpu; } RtConfig;
                                                            // romfs: directory with romfs.bin and index.json;
@@ -296,6 +368,7 @@ void rt_boot(void);                                        // boot.c
 // Modes of xcx.exe. main.c has run mem_init and parsed the paths; each mode calls ldr_load itself if it needs the
 // modules, registers its host functions, then seals (hostfn_seal, or implicitly at the first rt_call). Return the
 // process exit code.
+int probe_cheats(void);                                    // cheat_probe.c
 int probe_cfg(void);                                       // cfg_probe.c
 int probe_loader(void), probe_kernel(void), probe_ipc(void), probe_services(void), probe_fs(void);
 int probe_gfx_abi(void);                                   // gfx_abi_probe.c

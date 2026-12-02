@@ -1,11 +1,15 @@
 // Linux implementation of platform.h: pthreads, CLOCK_MONOTONIC, futex locks and condition variables, POSIX files,
 // /proc and sysfs for the load counters, posix_spawn for child processes.
 #define _GNU_SOURCE
+#include "../mods.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <locale.h>
+#include <pwd.h>
 #include <linux/fs.h>
 #include <linux/futex.h>
 #include <linux/userfaultfd.h>
@@ -21,13 +25,17 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <wctype.h>
 
 #include <SDL3/SDL_clipboard.h>
 
@@ -177,6 +185,15 @@ uint64_t plat_thread_cpu_ns(uint32_t tid) {
         fclose(f);
     }
     return ns;
+}
+
+// The thread's own CPU clock (the clock id pthread_getcpuclockid makes from a tid: CPUCLOCK_PERTHREAD | CPUCLOCK_SCHED).
+// Unlike schedstat, which moves only at a tick or a switch, the kernel brings a running thread's time up to date first.
+uint64_t plat_thread_busy_ns(uint32_t tid) {
+    struct timespec ts;
+    if (tid && clock_gettime((clockid_t)((~(uint32_t)tid << 3) | 6u), &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return plat_thread_cpu_ns(tid);
 }
 
 // ---- thread interruption: a signal handshake in place of Windows' SuspendThread / Get/SetThreadContext.
@@ -401,6 +418,9 @@ uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
         if (CPU_ISSET(i, &old)) prev |= 1ull << i;
     return prev;
 }
+
+uint32_t plat_thread_prefer_fast_cores(void) { return 0; }
+void plat_power_full_speed(void) {}
 
 uint32_t plat_cpu_count(void) {
     cpu_set_t set;
@@ -762,6 +782,45 @@ int64_t plat_file_size(const char *path) {
     return stat(path, &st) ? -1 : (int64_t)st.st_size;
 }
 
+int plat_file_stat(const char *path, int64_t *size, int64_t *mtime_ns) {
+    struct stat st;
+    if (stat(path, &st)) return 0;
+    *size = (int64_t)st.st_size;
+    *mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+    return 1;
+}
+
+// File systems known to keep a change time no copy tool can set and an inode number of the file's own (statfs
+// f_type). Not vfat, exfat, ntfs through FUSE or network file systems: some report the last-write time as the change
+// time, or make inode numbers up per mount.
+static int keeps_identity(long type) {
+    static const unsigned long known[] = {
+        0xEF53,      // ext2, ext3, ext4
+        0x9123683E,  // btrfs
+        0x58465342,  // xfs
+        0xF2F52010,  // f2fs
+        0x2FC12FC1,  // zfs
+        0xCA451A4E,  // bcachefs
+        0x01021994,  // tmpfs
+        0x794C7630,  // overlayfs
+    };
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
+        if ((unsigned long)(unsigned int)type == known[i]) return 1;
+    return 0;
+}
+
+int plat_file_identity(const char *path, uint64_t id[4]) {
+    struct stat st;
+    struct statfs fs;
+    if (statfs(path, &fs) || !keeps_identity((long)fs.f_type)) return 0;
+    if (stat(path, &st) || (!st.st_ctim.tv_sec && !st.st_ctim.tv_nsec)) return 0;
+    id[0] = (uint64_t)st.st_ctim.tv_sec * 1000000000u + (uint64_t)st.st_ctim.tv_nsec;
+    id[1] = (uint64_t)st.st_ino;
+    id[2] = 0;
+    id[3] = (uint64_t)st.st_dev;
+    return 1;
+}
+
 // The owner's write permission stands for Windows' read-only attribute.
 int plat_file_set_readonly(const char *path, int on) {
     struct stat st;
@@ -912,10 +971,44 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
 }
 
 // One handler for the synchronous faults. A SIGSEGV whose page-fault error code has the write bit set goes to the
-// write-fault hook first (memory.c thaws a frozen region); a fault in this executable's code then goes to the crash
-// hook (main.c); anything else gets the default action. Runs on the thread's signal stack.
+// write-fault hook first (memory.c thaws a frozen region); any other fault then goes to the crash hook (main.c), which
+// ends the process; without a hook it gets the default action. Runs on the thread's signal stack.
 static int (*fault_hook)(uint64_t addr);
 static void (*crash_fn)(const PlatCrash *c);
+
+// The report is static, not on the signal stack; a second thread that crashes meanwhile waits for the first to end
+// the process.
+static PlatCrash crash_report;
+static volatile int32_t crash_claimed;
+
+static PlatCrash *crash_claim(void) {
+    if (__atomic_exchange_n(&crash_claimed, 1, __ATOMIC_ACQ_REL))
+        for (;;) pause();
+    return &crash_report;
+}
+
+// The return addresses of this thread from glibc's backtrace, which unwinds through the signal frame, from the frame
+// at rip on (the handler's own frames dropped; all of them when rip is not among them), with their modules.
+static void crash_frames(PlatCrash *x, uintptr_t rip) {
+    void *f[64];
+    int n = backtrace(f, 64), from = 0;
+    for (int i = 0; i < n; i++)
+        if ((uintptr_t)f[i] == rip) { from = i; break; }
+    Dl_info self;
+    int have_self = dladdr((void *)plat_crash_hook, &self);
+    for (int i = from; i < n && x->nframes < (int)(sizeof x->frames / sizeof *x->frames); i++) {
+        Dl_info at;
+        int k = x->nframes++;
+        x->frames[k] = (uintptr_t)f[i];
+        if (!dladdr(f[i], &at) || !at.dli_fname) {
+            x->frame_module[k] = "", x->frame_offset[k] = (uintptr_t)f[i];
+        } else {
+            x->frame_offset[k] = (uintptr_t)f[i] - (uintptr_t)at.dli_fbase;
+            const char *nm = strrchr(at.dli_fname, '/');
+            x->frame_module[k] = have_self && at.dli_fbase == self.dli_fbase ? NULL : nm ? nm + 1 : at.dli_fname;
+        }
+    }
+}
 
 static void fault_handler(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
@@ -923,15 +1016,38 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     if (sig == SIGSEGV && fault_hook && (err & 2) && fault_hook((uint64_t)(uintptr_t)si->si_addr)) return;
     uintptr_t rip = (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
     Dl_info at, self;
-    if (crash_fn && dladdr((void *)rip, &at) && dladdr((void *)plat_crash_hook, &self) && at.dli_fbase == self.dli_fbase) {
-        PlatCrash c = {sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
-                       : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
-                       (uint32_t)sig, rip, rip - (uintptr_t)self.dli_fbase, -1, 0};
+    if (crash_fn) {
+        int found = dladdr((void *)rip, &at) && at.dli_fname;
+        PlatCrash *c = crash_claim();
+        *c = (PlatCrash){sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
+                         : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
+                         (uint32_t)sig, rip, found ? rip - (uintptr_t)at.dli_fbase : rip, -1, 0};
+        if (!found) {
+            c->module = "";
+        } else if (!dladdr((void *)plat_crash_hook, &self) || at.dli_fbase != self.dli_fbase) {
+            const char *n = strrchr(at.dli_fname, '/');
+            c->module = n ? n + 1 : at.dli_fname;
+        }
         if (sig == SIGSEGV || sig == SIGBUS)
-            c.access = (err & 16) ? 8 : (err & 2) ? 1 : 0, c.addr = (uint64_t)(uintptr_t)si->si_addr;
-        crash_fn(&c);
+            c->access = (err & 16) ? 8 : (err & 2) ? 1 : 0, c->addr = (uint64_t)(uintptr_t)si->si_addr;
+        crash_frames(c, rip);
+        crash_fn(c);
     }
     signal(sig, SIG_DFL);   // returns into the faulting instruction, which faults again with the default action
+}
+
+// abort() (a failed assert, std::terminate): the frames of its caller; rip is the innermost one in this executable.
+static void abort_handler(int sig) {
+    if (crash_fn) {
+        PlatCrash *c = crash_claim();
+        *c = (PlatCrash){"abort", (uint32_t)sig, 0, 0, -1, 0};
+        crash_frames(c, 0);
+        for (int i = 0; i < c->nframes; i++)
+            if (!c->frame_module[i]) { c->rip = c->frames[i], c->offset = c->frame_offset[i]; break; }
+        crash_fn(c);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
 static void fault_install(void) {
@@ -955,6 +1071,16 @@ void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
 void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
     crash_fn = fn;
     fault_install();
+    void *warm[2];
+    backtrace(warm, 2);   // loads the unwinder (libgcc_s) now: a crash handler should not have to
+    signal(SIGABRT, abort_handler);
+}
+
+int plat_backtrace(uintptr_t *frames, int max, int skip) {
+    void *f[64];
+    int n = backtrace(f, 64), k = 0;
+    for (int i = skip + 1; i < n && k < max; i++) frames[k++] = (uintptr_t)f[i];
+    return k;
 }
 
 void plat_reexec(void) {
@@ -972,6 +1098,73 @@ void plat_reexec(void) {
     execv("/proc/self/exe", argv);
     fprintf(stderr, "FATAL: re-running the process failed (%s)\n", strerror(errno));
     _exit(70);
+}
+
+// Whether environment entry e ("NAME=value") is named name.
+static int env_named(const char *e, const char *name) {
+    size_t n = strlen(name);
+    return !strncmp(e, name, n) && e[n] == '=';
+}
+
+int plat_start_copy(const char *set, const char *const *drop) {
+    static char args[16384];
+    char *argv[256];
+    int argc = 0;
+    FILE *f = fopen("/proc/self/cmdline", "rbe");
+    size_t n = f ? fread(args, 1, sizeof args - 1, f) : 0;
+    if (f) fclose(f);
+    args[n] = 0;
+    for (size_t i = 0; i < n && argc < 255; i += strlen(args + i) + 1) argv[argc++] = args + i;
+    argv[argc] = NULL;
+    if (!argc) return 0;
+    // the copy's environment: this process's, less drop and set's name, plus set; this process's own isn't touched
+    char setname[256] = "";
+    const char *eq = set ? strchr(set, '=') : NULL;
+    if (eq && (size_t)(eq - set) < sizeof setname) memcpy(setname, set, (size_t)(eq - set));
+    size_t count = 0;
+    for (char **e = environ; e && *e; e++) count++;
+    char **envp = malloc((count + 2) * sizeof *envp);
+    if (!envp) return 0;
+    size_t k = 0;
+    for (char **e = environ; e && *e; e++) {
+        int skip = setname[0] && env_named(*e, setname);
+        for (const char *const *d = drop; d && *d && !skip; d++) skip = env_named(*e, *d);
+        if (!skip) envp[k++] = *e;
+    }
+    if (set) envp[k++] = (char *)set;
+    envp[k] = NULL;
+    // no descriptor of this process goes to the copy, whether or not it was opened with O_CLOEXEC
+    posix_spawn_file_actions_t fa;
+    int have_fa = posix_spawn_file_actions_init(&fa) == 0;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+    if (have_fa) posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+#endif
+    pid_t pid;
+    int ok = posix_spawn(&pid, "/proc/self/exe", have_fa ? &fa : NULL, NULL, argv, envp) == 0;
+    if (have_fa) posix_spawn_file_actions_destroy(&fa);
+    free(envp);
+    return ok;
+}
+
+// Ended: no /proc entry, or a zombie its parent hasn't reaped yet (the launcher may not wait for it).
+static int process_ended(uint32_t pid) {
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/%u/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 1;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    const char *e = strrchr(buf, ')');
+    return !e || e[1] != ' ' || e[2] == 'Z' || e[2] == 'X';
+}
+
+int plat_wait_process_exit(uint32_t pid, uint32_t ms) {
+    for (uint32_t t = 0;; t += 50) {
+        if (process_ended(pid)) return 1;
+        if (t >= ms) return 0;
+        usleep(50000);
+    }
 }
 
 int plat_mem_read(uint64_t addr, void *out, size_t n) {
@@ -1190,6 +1383,35 @@ uint32_t plat_thread_id(void) {
     return tid;
 }
 
+void plat_identity(PlatIdentity *o) {
+    memset(o, 0, sizeof *o);
+    struct passwd pw, *got = NULL;
+    char buf[4096];
+    if (!getpwuid_r(getuid(), &pw, buf, sizeof buf, &got) && got) {
+        snprintf(o->user, sizeof o->user, "%s", pw.pw_name ? pw.pw_name : "");
+        if (pw.pw_gecos) snprintf(o->full_name, sizeof o->full_name, "%.*s", (int)strcspn(pw.pw_gecos, ","), pw.pw_gecos);
+        if (pw.pw_dir) snprintf(o->home, sizeof o->home, "%s", pw.pw_dir);
+    }
+    if (!o->user[0]) plat_getenv("USER", o->user, sizeof o->user);
+    const char *h = getenv("HOME");
+    if (h && *h) snprintf(o->home, sizeof o->home, "%s", h);
+    if (!gethostname(o->host, sizeof o->host)) o->host[sizeof o->host - 1] = 0;
+    else o->host[0] = 0;
+    snprintf(o->computer, sizeof o->computer, "%.*s", (int)strcspn(o->host, "."), o->host);
+}
+
+uint32_t plat_char_lower(uint32_t cp) {
+    if (cp < 0x80) return cp >= 'A' && cp <= 'Z' ? cp + 32 : cp;
+    static locale_t loc;   // the C locale's towlower knows ASCII only
+    if (!__atomic_load_n(&loc, __ATOMIC_ACQUIRE)) {
+        locale_t l = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+        if (!l) return cp;
+        locale_t none = (locale_t)0;
+        if (!__atomic_compare_exchange_n(&loc, &none, l, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) freelocale(l);
+    }
+    return (uint32_t)towlower_l((wint_t)cp, loc);
+}
+
 // The first set variable of names ("ru_RU.UTF-8") as a BCP-47 tag ("ru-RU") into tag; "" for C and POSIX.
 static void locale_tag(const char *const *names, int n, char *tag, size_t cap) {
     const char *v = NULL;
@@ -1261,7 +1483,17 @@ int plat_stderr_path(char *out, size_t cap) {
 
 // ---- process
 
+#ifdef XCX_PGO_GEN
+// compiler-rt's profile runtime (an instrumented build, tools/build_game.py --pgo gen). It writes its counters from an
+// atexit handler, which _exit skips; __llvm_profile_dump writes them once and makes later writes no-ops.
+int __llvm_profile_dump(void);
+#endif
+
 void plat_exit(int code) {
+#ifdef XCX_PGO_GEN
+    __llvm_profile_dump();
+#endif
+    if (!code) rt_mods_shutdown();
     fflush(stdout);
     fflush(stderr);
     _exit(code);
@@ -1522,8 +1754,8 @@ void plat_cpu_load(PlatLoad *l, float *total_pct, float *proc_pct, float *temp_c
     if (l->temp[0] && read_u64_file(l->temp, &mc)) *temp_c = (float)mc / 1000.0f;
 }
 
-void plat_gpu_load(PlatLoad *l, float *load_pct, float *vram_used_mb) {
-    *load_pct = *vram_used_mb = -1;
+void plat_gpu_load(PlatLoad *l, float *load_pct, float *game_pct, float *vram_used_mb) {
+    *load_pct = *game_pct = *vram_used_mb = -1;   // gpu_busy_percent is the whole GPU's: no share per process
     if (!l || !l->gpu[0]) return;
     char path[300];
     uint64_t v;
@@ -1616,6 +1848,13 @@ void plat_child_stop(PlatChild *c) {
     free(c);
 }
 
+// Raising a process's nice value needs no privilege; lowering it again would, so this is for good.
+void plat_child_lower(PlatChild *c) {
+    if (c && c->pid > 0) setpriority(PRIO_PROCESS, (id_t)c->pid, nice_of(PLAT_PRIO_LOWEST));
+}
+
+int plat_child_lowers(void) { return 1; }
+
 // A child that died makes the write fail with EPIPE; SIGPIPE is ignored for the process (main.c), as Windows has none.
 int plat_child_write(PlatChild *c, const void *data, size_t n) { return write_all(c->in, data, n); }
 
@@ -1624,4 +1863,45 @@ long plat_child_read(PlatChild *c, void *buf, size_t cap) {
     do k = read(c->out, buf, cap);
     while (k < 0 && errno == EINTR);
     return (long)k;
+}
+
+// ---- local channel (platform.h plat_ipc_*): a Unix stream socket the other program listens on
+struct PlatIpc { int fd; };
+
+PlatIpc *plat_ipc_connect(const char *name) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (strlen(name) >= sizeof a.sun_path) return NULL;
+    strcpy(a.sun_path, name);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return NULL;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return NULL; }
+    PlatIpc *c = malloc(sizeof *c);
+    if (!c) { close(fd); return NULL; }
+    c->fd = fd;
+    return c;
+}
+
+int plat_ipc_write(PlatIpc *c, const void *buf, size_t n) {
+    const char *p = buf;
+    while (n) {
+        ssize_t done = send(c->fd, p, n, MSG_NOSIGNAL);
+        if (done < 0 && errno == EINTR) continue;
+        if (done <= 0) return 0;
+        p += done;
+        n -= (size_t)done;
+    }
+    return 1;
+}
+
+int64_t plat_ipc_read(PlatIpc *c, void *buf, size_t cap) {
+    ssize_t got = recv(c->fd, buf, cap, MSG_DONTWAIT);
+    if (got > 0) return got;
+    if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+    return -1;
+}
+
+void plat_ipc_close(PlatIpc *c) {
+    if (!c) return;
+    close(c->fd);
+    free(c);
 }

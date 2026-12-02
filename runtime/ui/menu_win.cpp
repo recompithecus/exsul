@@ -47,12 +47,13 @@ extern "C" int menu_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res)
     case WM_SYSKEYDOWN:
         // bit 30: auto-repeat
         // Esc with the menu open (opened by F1 too) is not a toggle here: it goes to the menu, which closes itself
-        if (!(l & (1 << 30)) && (w == VK_F1 || (w == VK_ESCAPE && !menu_is_open()))) {
+        if (!(l & (1 << 30)) && !menu_keys_off() && (w == VK_F1 || (w == VK_ESCAPE && !menu_is_open()))) {
             menu_toggle();
             *res = 0;
             return 1;
         }
-        if (w == VK_F10) {   // also keeps F10 from opening the window menu
+        // F10, and F2 while no button is bound to it; F10 also kept from opening the window menu
+        if (!menu_keys_off() && (w == VK_F10 || (w == VK_F2 && input_overlay_f2()))) {
             if (!(l & (1 << 30))) menu_perf_cycle();
             *res = 0;
             return 1;

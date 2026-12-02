@@ -101,6 +101,7 @@ typedef struct VkExec {
     uint32_t fbl_mask;                   // attachments of the open pass in that layout: bit i colour i, bit 8 depth
     uint32_t fb_dirty;                   // attachments of the open pass written by a draw or clear since the pass began
                                          // or the last in-pass barrier
+    uint32_t fb_read;                    // attachments of the open pass a draw sampled since then (write after read)
     const void *fb_fs;                   // feedback_scan's memo: fragment shader, texture bind serial, pass serial
     uint32_t fb_serial, fb_pass, fb_sampled;
     uint32_t tex_serial, pass_serial;    // bumped by every texture or image bind and pass begin
@@ -111,6 +112,7 @@ typedef struct VkExec {
 void vk_exec_pass_begin(VkExec *ex);
 // Ends the open pass (no-op without one) and marks its targets GPU-written. Call before copies and dispatches.
 void vk_exec_pass_end(VkExec *ex);
+void vk_exec_feedback_war(VkExec *ex, uint32_t written);   // before a clear: dependency on sampled reads (vk_exec_draw.c)
 // Full memory barrier (all commands, all memory); ends the open pass first. Copies and dispatches order themselves with
 // it. Skipped when nothing was recorded since the last one.
 void vk_exec_barrier(VkExec *ex);
@@ -123,6 +125,15 @@ void vk_exec_inline_end(int reopen);
 // vk_exec_draw.c: forget what the command buffer being recorded has bound (pipeline, sets, dynamic state, vertex
 // buffers): the replay continues in a new one (vk_sync_split).
 void vk_exec_draw_new_cb(void);
+// vk_exec_draw.c: forget the pipelines the draws memoized by state (PM, PMT); vk_pipeline_set_indep, with no draw being
+// recorded.
+void vk_exec_draw_forget_pipelines(void);
+// vk_bokeh.c (XCX_BOKEH): far bokeh as the game's scaling pass begins, the projection from the scene draws, per present.
+void vk_bokeh_pass(VkExec *ex);
+void vk_bokeh_draw(VkExec *ex);
+void vk_bokeh_frame(void);
+int vk_bokeh_wants_clouds(void);         // the next cloud draw should be marked (vk_exec_draw.c)
+void vk_bokeh_clouds(VkExec *ex);        // a cloud draw, before its pass begins
 VkBuffer vk_exec_inline_buffer(VkDeviceSize size);
 // vk_exec.c: the stand-in a 3D BC render target is drawn through goes with its image (vk_exec_image_gone).
 void vk_exec_bc_gone(VkImage image);
@@ -145,6 +156,7 @@ typedef struct {
     uint64_t fb_draws, fb_barriers, fb_restarts, fb_layouts;   // feedback loops: draws sampling a written target of
                                                                // their pass, in-pass barriers, pass restarts, layout
                                                                // transitions
+    uint64_t fb_wars;                                          // draws and clears writing a target a draw sampled
 } VkExecFrame;
 extern VkExecFrame vk_exec_frame;
 void vk_exec_frame_written(const tex_t *t);                    // vk_texture_gpu_written: t rendered or copied into
@@ -158,6 +170,16 @@ extern int vk_dump_armed;
 void vk_dump_init(void);                 // reads the environment; vk_exec_record's first call
 void vk_dump_pass_end(VkExec *ex);       // after vkCmdEndRendering
 void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info);   // after a draw's binds
+// vk_ao.c (XCX_AO): the Ambient occlusion row. Pass begins (the scene depth), the game's occlusion draws (kind 1 the
+// occlusion with its projection, 2 and 3 its blurs; 1 = skip the draw), the lighting's descriptor for the game's
+// occlusion target while Strong ran (vk_ao_swap_image), per present.
+extern VkImage vk_ao_swap_image;
+int vk_ao_active(void);
+float vk_ao_floor(void);
+void vk_ao_pass(VkExec *ex);
+int vk_ao_draw(VkExec *ex, int kind, const float proj[4]);
+void vk_ao_swap(VkDescriptorImageInfo *d);
+void vk_ao_frame(void);
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d);
 void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // before a copy or texture clear is replayed
 void vk_dump_present(uint64_t frame);    // vk_be_present: waits for the dump frame's copies and closes the logs
