@@ -185,6 +185,10 @@ def flag_path(p):
 def cmd_arg(s):
     """s for a Ninja command line: Ninja-escaped, and quoted when it holds a space (a user or folder name), as clang and
     lld split their Windows command line at unquoted spaces."""
+    if not WIN:
+        import shlex
+        # Ninja unescapes dollars before the POSIX shell sees its command.
+        return shlex.quote(s).replace('$', '$$')
     s = s.replace('$', '$$')
     return f'"{s}"' if ' ' in s else s
 
