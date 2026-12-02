@@ -1055,7 +1055,9 @@ int plat_fs_kind(const char *path) {
     return S_ISLNK(st.st_mode) ? PLAT_FS_LINK : S_ISDIR(st.st_mode) ? PLAT_FS_DIR : PLAT_FS_FILE;
 }
 
-int plat_fs_mkdir(const char *path) { return mkdir(path, 0755) ? fs_err(errno) : PLAT_FS_OK; }
+#include "korri-managed-mkdir.h"
+
+int plat_fs_mkdir(const char *path) { return korri_managed_mkdir(path) ? fs_err(errno) : PLAT_FS_OK; }
 
 int plat_fs_rmdir(const char *path) {
     struct stat st;
