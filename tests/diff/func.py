@@ -2,7 +2,16 @@
 same function from its entry until it returns.
 
 Picks functions from the ExeFS modules: no branches out of the function, no SVC, BRK, system register, exclusive or
-atomic instructions; with conditional branches, and loops, jump tables, SIMD and calls where the module has them.
+atomic instructions, no hook of the generator (below); with conditional branches, and loops, jump tables, SIMD and
+calls where the module has them.
+
+The generator's hook modules (every recomp/ module gen.py imports that has verified() or validate(): appendage,
+romfs_mods, mod_state, load_menu, ...) add calls into runtime code at chosen sites of one verified build. A function
+that carries one runs code the harness doesn't link and differs from the guest on purpose, so it is left out. Which
+functions those are is not listed here: each hook module has a switch on gen.Emitter named after it (mod_menu:
+mod_menu_hook), and a function carries a hook when its C changes with that switch off. Each module's line names the
+hooks that are on and the functions left out for each; a hook module without a switch stops the test. --hooks lists
+every function of each module that carries one, per hook module, and runs nothing.
 Emits them with the generator's own Emitter, compiles them with tests/diff/harness.c, and runs each from random
 states: x0-x7 point into the scratch buffer (or hold small integers), the buffer holds pointers into itself and random
 data, SP sits near the buffer's top and LR is a sentinel address. Unicorn (Cortex-A57) stops when PC reaches the
@@ -19,15 +28,17 @@ With --patches, the spin waits of the table (recomp/patches.py `spin`) are emitt
 that hold one come first (a quarter of the picks at most); a case whose loop does not leave runs into --steps.
 
 Usage: func.py [--exefs DIR] [--modules main,subsdk0,sdk] [--functions N] [--cases K] [--seed S] [--jobs J]
-               [--patches FILE]
+               [--patches FILE] [--hooks]
 """
 import argparse
+import copy
 import os
 import platform
 import random
 import subprocess
 import sys
 import time
+import types
 import zlib
 from collections import Counter
 from pathlib import Path
@@ -108,7 +119,7 @@ def pick_functions(name, mod, count, r, spins=None):
     for pool in (with_spin, with_br, with_call, rest):
         r.shuffle(pool)
     emitter = gen.Emitter(mod, set((mod.lo + starts * 4).tolist()), spins=spins)
-    picks, tags_seen = [], Counter()
+    picks, tags_seen, hooked = [], Counter(), {}
     # Functions with a spin wait first, then with a br (jump tables, fallbacks), at most a quarter of the picks each;
     # then functions with calls, at most half.
     for pool, quota in ((with_spin, count // 4), (with_br, count // 4), (with_call, count // 2), (rest, count)):
@@ -119,7 +130,7 @@ def pick_functions(name, mod, count, r, spins=None):
             entry, end = mod.lo + int(starts[i]) * 4, mod.lo + int(ends[i]) * 4
             if any(e == entry for e, _, _ in picks):
                 continue
-            tags = check_function(emitter, entry, end)
+            tags = check_function(emitter, entry, end, hooked)
             if tags is None:
                 continue
             if any(spins.get(x) is not None for x in range(entry, end, 4)):
@@ -132,7 +143,34 @@ def pick_functions(name, mod, count, r, spins=None):
         tags_seen.update(tags)
     print(f'{name}: {len(starts)} functions, {len(cand)} candidates, picked {len(picks)}: '
           f'{dict(tags_seen)}', flush=True)
+    switches = hook_switches(emitter)
+    on = [n for n, a in switches.items() if getattr(emitter, a)]
+    off = [n for n in switches if n not in on]
+    left = '; '.join(f'{n} {len(es)} (' + ', '.join(f'{name}+{e - mod.lo:#x}' for e in es) + ')'
+                     for n, es in sorted(hooked.items()))
+    print(f'{name}: generator hooks on: {", ".join(on) or "none"} (off: {", ".join(off) or "none"}); left out for a '
+          f'hook: {len({e for es in hooked.values() for e in es})} functions{": " + left if left else ""}', flush=True)
     return picks, emitter
+
+
+def hook_census(name, mod):
+    """--hooks: every function of mod whose C a generator hook changes, per hook module (minutes for main)."""
+    t = time.time()
+    starts, _ = gen.discover(mod)
+    ends = np.append(starts[1:], len(mod.words))
+    emitter = gen.Emitter(mod, set((mod.lo + starts * 4).tolist()))
+    switches = hook_switches(emitter)
+    found = {}
+    if any(getattr(emitter, a) for a in switches.values()):
+        for s, e in zip(starts, ends):
+            entry = mod.lo + int(s) * 4
+            for n in hooks_in(emitter, entry, mod.lo + int(e) * 4):
+                found.setdefault(n, []).append(entry)
+    on = [n for n, a in switches.items() if getattr(emitter, a)]
+    print(f'{name}: {len(starts)} functions, generator hooks on: {", ".join(on) or "none"}; '
+          f'{len({x for es in found.values() for x in es})} functions carry one ({time.time() - t:.0f}s)', flush=True)
+    for n, es in sorted(found.items()):
+        print(f'  {n} {len(es)}: ' + ', '.join(f'{name}+{x - mod.lo:#x}' for x in es), flush=True)
 
 
 def call_sites(mod, entry, end):
@@ -147,8 +185,52 @@ def callees(emitter, entry, end):
             if mod.lift(a).kind == 'bl' and mod.lift(a).target in emitter.starts}
 
 
-def check_function(emitter, entry, end):
-    """Tags of a function the test can run in isolation, or None."""
+def hook_switches(emitter):
+    """{hook module: its switch on the Emitter} for every module gen.py imports from recomp/ that has verified() or
+    validate(). The switch is the bool attribute named after the module, or <name>_hook. Found once per Emitter."""
+    found = getattr(emitter, '_func_hook_switches', None)
+    if found is not None:
+        return found
+    switches = {}
+    for name, m in sorted(vars(gen).items()):
+        if not isinstance(m, types.ModuleType) or not (hasattr(m, 'verified') or hasattr(m, 'validate')):
+            continue
+        if Path(getattr(m, '__file__', '') or '.').resolve().parent != (ROOT / 'recomp').resolve():
+            continue
+        attr = next((a for a in (name, name + '_hook') if isinstance(getattr(emitter, a, None), bool)), None)
+        if attr is None:
+            raise SystemExit(f'func.py: recomp/{name}.py is a hook module without a switch on gen.Emitter '
+                             f'(a bool attribute {name} or {name}_hook), so the functions it hooks are not known')
+        switches[name] = attr
+    emitter._func_hook_switches = switches
+    return switches
+
+
+def hooks_in(emitter, entry, end):
+    """The hook modules whose switch, turned off alone, changes the C of [entry, end); [] when none does."""
+    on = {n: a for n, a in hook_switches(emitter).items() if getattr(emitter, a)}
+    if not on:
+        return []
+    text = emitter.function(entry, end)[0]
+    # Shallow copies: they share the Emitter's counters (stats, unsupported, uses_patches), which this test doesn't
+    # read, so the extra emits only add to those.
+    off = copy.copy(emitter)
+    for a in on.values():
+        setattr(off, a, False)
+    if off.function(entry, end)[0] == text:
+        return []
+    found = []
+    for n, a in on.items():
+        one = copy.copy(emitter)
+        setattr(one, a, False)
+        if one.function(entry, end)[0] != text:
+            found.append(n)
+    return found or ['+'.join(on)]   # only all of them off together changes it
+
+
+def check_function(emitter, entry, end, hooked=None):
+    """Tags of a function the test can run in isolation, or None. hooked: {hook module: [entry]}, filled with the
+    functions left out because a generator hook changes them."""
     mod = emitter.mod
     insns = [mod.lift(a) for a in range(entry, end, 4)]
     if insns[-1].kind not in gen.TERMINATORS or not any(i.kind == 'ret' for i in insns):
@@ -173,6 +255,12 @@ def check_function(emitter, entry, end):
                 return None
     if simd_mask(mod.words[(entry - mod.lo) >> 2:(end - mod.lo) >> 2]).any():
         tags.add('simd')
+    hooks = hooks_in(emitter, entry, end)
+    if hooks:
+        for n in hooks:
+            if hooked is not None:
+                hooked.setdefault(n, []).append(entry)
+        return None
     return tags
 
 
@@ -344,6 +432,8 @@ def main():
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--show', type=int, default=20)
     ap.add_argument('--patches', type=Path, help='patch table whose spin waits are emitted with their gates')
+    ap.add_argument('--hooks', action='store_true',
+                    help='list every function a generator hook changes, per hook module, and stop')
     ap.add_argument('--cflags', default='-march=x86-64-v3' if platform.machine().lower() in ('amd64', 'x86_64') else '')
     args = ap.parse_args()
     r = random.Random(args.seed)
@@ -359,6 +449,9 @@ def main():
         if name not in want:
             continue
         mod = Module(name, args.exefs / name, base, 'c')
+        if args.hooks:
+            hook_census(name, mod)
+            continue
         img = work / f'{name}.img'
         img.write_bytes(mod.image)
         images.append((base, img, mod.image))
@@ -366,6 +459,8 @@ def main():
         for entry, end, t in picks:
             emitted.append((name, entry, end, emitter))
             tags.append(t)
+    if args.hooks:
+        return 0
     print(f'picked {len(emitted)} functions ({time.time() - t0:.0f}s)', flush=True)
 
     t1 = time.time()

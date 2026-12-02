@@ -1,13 +1,13 @@
-"""Assemble the Linux release folder of docs/installer.md ("Linux release") and pack it as an AppImage.
+"""Assemble the Linux release folder of docs/installer.md ("Linux release") and pack it as an AppImage and a tarball.
 
     .venv/bin/python tools/make_release_linux.py --out build/release/XCX-Setup-linux \\
-        [--appimage build/release/XCX-Setup-<version>-linux.AppImage]
+        [--appimage build/release/XCX-Setup-<version>-linux.AppImage] [--tarball build/release/XCX-Setup-<version>-linux.tar.gz]
     .venv/bin/python tools/make_release_linux.py --out build/release/XCX-Setup-linux --prove
 
 The same model as the Windows release (tools/make_release.py, whose download cache, unpacking and checks this reuses): the
-folder carries the setup and a toolchain, never game code; the player's machine builds the game. Everything that runs on
-the player's machine is built against the Steam Runtime 3 "sniper" SDK sysroot (glibc 2.31), so the AppImage and the
-game it builds run on SteamOS and on any distribution at least as new. Needs network access on the first run, make,
+folder carries the setup and a toolchain, never game code; the player's machine builds the game. The runtime and game
+link against the Steam Runtime 3 "sniper" SDK sysroot (glibc 2.31). Bundled LLVM/Python dependencies require glibc 2.34;
+check_glibc verifies that package floor. Needs network access on the first run, Git, make, pkg-config, file,
 the .NET 10 SDK and Python 3.12+ with Pillow (.venv). The folder holds:
 
     python/    python-build-standalone 3.14 (with tkinter) + the packages of tools/requirements-installer.txt; a .pth
@@ -15,14 +15,18 @@ the .NET 10 SDK and Python 3.12+ with Pillow (.venv). The folder holds:
     llvm/      LLVM 23 (clang, lld, llvm-ar, the clang resource headers) and llvm/sysroot: the files of the sniper SDK
                sysroot the game's compile and link read, nothing else (recorded while building the runtime library)
     runtime/   libxcxrt.a and libxcxrt-v2.a (build_game.py --make-runtime-lib --sysroot, --cpu x86-64-v3 and -v2), the
-               runtime headers, romfs.c, patches.c and ov_zstd.c (compiled per install),
+               runtime headers, romfs.c, patches.c, ov_zstd.c and mod_menu_adapter.c (compiled per install),
                xcx.png (the window icon), deps/ (Vulkan headers 1.4.363, VMA, zstd
                built static; SDL3, Opus and libvpx come from the sysroot)
-    bin/       xcx_xlate (+ .id), hactool, ninja, libSDL3.so.0 (the sysroot's; the game finds it beside itself)
-    recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, xcx.ini.example, VERSION
+    bin/       xcx_xlate (+ .id), hactool, ninja, xcx-unpack (tools/build_unpack.py), libSDL3.so.0 (the sysroot's;
+               the game finds it beside itself)
+    recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, xcx.ini.example, docs/mods/, public API references and examples/mods/hello/, VERSION
     AppRun, xcx-setup.desktop, xcx-setup.png   the AppImage entry: python/bin/python3 -m installer.gui
+    xcx-setup  the start script of the unpacked folder (the tarball): runs AppRun with its arguments
 
---appimage packs the folder with appimagetool and the static type-2 runtime (no libfuse2 on the host). --prove compiles
+--appimage packs the folder with appimagetool and the static type-2 runtime (no libfuse2 on the host). --tarball packs
+the same folder as XCX-Setup/ in a .tar.gz, for a launcher that deploys it unpacked (a Flatpak sandbox runs no
+AppImage without FUSE); the archive keeps the modes and the symlinks. --prove compiles
 generated/upd (2.0.0) and links build/release-linux-check/xcx with the folder's tools only, then runs the probes beside it;
 it reads game-derived files, so it is a local step, never CI's. Everything else needs no game files
 (.github/workflows/release.yml): libxcxrt.a takes the module layout from tools/runtime-layout.
@@ -198,6 +202,10 @@ def build_bin(out, llvm, sysroot):
     run([sys.executable, ROOT / 'tools' / 'build_xlate.py', '--out', xl, '--llvm', llvm, '--sysroot', sysroot])
     shutil.copy2(xl / 'xcx_xlate', b / 'xcx_xlate')
     shutil.copy2(xl / 'xcx_xlate.id', b / 'xcx_xlate.id')
+    import build_unpack   # bin/xcx-unpack, the mod manager's RAR reader, against the release's glibc
+    exe = build_unpack.build(llvm / 'bin' / 'clang', b / 'xcx-unpack',
+                             ['--target=x86_64-linux-gnu', f'--sysroot={sysroot}', '-fuse-ld=lld'])
+    build_unpack.smoke(exe)
     sdl = (sysroot / 'usr' / 'lib' / 'x86_64-linux-gnu' / 'libSDL3.so.0').resolve()
     shutil.copy2(sdl, b / 'libSDL3.so.0')
 
@@ -383,6 +391,8 @@ def build_python(out, llvm, sysroot):
 
 def collect_licenses(out, sysroot):
     lic = out / 'licenses'
+    import build_unpack
+    build_unpack.copy_license(lic)
     lic.mkdir(parents=True, exist_ok=True)
     doc = sysroot / 'usr' / 'share' / 'doc'
     pairs = [
@@ -414,18 +424,26 @@ def sys_version(out):
 
 
 APPRUN = '''#!/bin/sh
-# The AppImage entry: the setup window, run by the bundled Python from the read-only mount (no bytecode written there).
+# The AppImage entry (and the tarball's, through xcx-setup): the setup window, run by the bundled Python from the
+# read-only mount (no bytecode written there). Its arguments go to the window: --play starts the game when this
+# release built it (installer/play.py), and what the window does not know goes on to the game.
 HERE="$(dirname "$(readlink -f "$0")")"
 export PYTHONDONTWRITEBYTECODE=1
 export TCL_LIBRARY="$HERE/python/lib/tcl9.0"
 export TK_LIBRARY="$HERE/python/lib/tk9.0"
+# `-m installer ...` runs the command line without a window, for a launcher that sets the game up (the same arguments
+# as the Windows release's python.exe)
+if [ "$1" = "-m" ] && [ "$2" = "installer" ]; then
+    shift 2
+    exec "$HERE/python/bin/python3" -m installer "$@"
+fi
 exec "$HERE/python/bin/python3" -m installer.gui "$@"
 '''
 
 DESKTOP = '''[Desktop Entry]
 Type=Application
 Name=XCX Recomp Setup
-Comment=Builds Tears of the Kingdom for this PC from your own game files
+Comment=Builds Xenoblade Chronicles X for this PC from your own game files
 Exec=AppRun
 Icon=xcx-setup
 Categories=Game;
@@ -433,9 +451,22 @@ Terminal=false
 '''
 
 
+# The unpacked folder's entry: the tarball has no AppImage runtime to start AppRun
+START = '''#!/bin/sh
+# XCX Recomp Setup, unpacked: the same as running the AppImage (AppRun beside this script), with the same arguments:
+#   ./xcx-setup                                  the setup window
+#   ./xcx-setup --play [--dest DIR] [GAME ARGS]  the game when it is built, else the window, then the game
+#   ./xcx-setup -m installer --dest DIR ...      the command line without a window (docs/installer.md)
+exec "$(dirname "$(readlink -f "$0")")/AppRun" "$@"
+'''
+TAR_ROOT = 'XCX-Setup'   # the tarball's one top folder
+
+
 def build_entry(out):
     (out / 'AppRun').write_text(APPRUN, encoding='utf-8')
     (out / 'AppRun').chmod(0o755)
+    (out / 'xcx-setup').write_text(START, encoding='utf-8')
+    (out / 'xcx-setup').chmod(0o755)
     (out / 'xcx-setup.desktop').write_text(DESKTOP, encoding='utf-8')
     shutil.copy2(out / 'runtime' / 'xcx.png', out / 'xcx-setup.png')
     (out / '.DirIcon').symlink_to('xcx-setup.png')
@@ -448,6 +479,14 @@ def write_appimage(out, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, ARCH='x86_64', APPIMAGE_EXTRACT_AND_RUN='1')
     run([tool, '--no-appstream', '--runtime-file', runtime, out, path], env=env)
+    print(f'{path}: {mr.mib(path.stat().st_size)}')
+
+
+def write_tarball(out, path):
+    """The folder as TAR_ROOT/ in a gzip tarball: names sorted, owner root, so two builds of one tree match."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    run(['tar', '--sort=name', '--owner=0', '--group=0', '--numeric-owner', '--format=gnu',
+         '--transform', f's,^{out.name},{TAR_ROOT},', '-C', out.parent, '-czf', path, out.name])
     print(f'{path}: {mr.mib(path.stat().st_size)}')
 
 
@@ -512,6 +551,37 @@ def check_bundle(out):
     if r.returncode:
         sys.exit(f'bundle check: window selftest exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
     print('bundle check: the window built every screen in both languages and closed')
+    for entry in ('AppRun', 'xcx-setup'):
+        check_play(out, entry)
+
+
+FAKE_GAME = '''#!/bin/sh
+printf '%s\\n' "$@" > args.txt
+[ -z "$TCL_LIBRARY$APPDIR" ] || exit 9
+exit 7
+'''
+
+
+def check_play(out, entry):
+    """entry --play on a folder that looks like a finished build of this release starts its game with the arguments
+    the window does not know, waits for it and ends with its exit code (installer/play.py)."""
+    dest = CHECK / 'play' / entry
+    shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True)
+    release = (out / 'VERSION').read_text().strip()
+    (dest / 'xcx-install.json').write_text(f'{{"format": 1, "release": "{release}", "complete": "{release}", '
+                                           f'"inputs": {{}}, "steps": {{}}}}\n')
+    (dest / 'xcx').write_text(FAKE_GAME)
+    (dest / 'xcx').chmod(0o755)
+    game = ['--fullscreen', '--set', 'FPS_LIMIT=30', '--', '--profile', 'my saves']
+    r = subprocess.run([str(out / entry), '--play', '--dest', str(dest), *game], cwd='/', capture_output=True,
+                       text=True, timeout=120)
+    got = (dest / 'args.txt').read_text().splitlines() if (dest / 'args.txt').is_file() else None
+    want = ['--fullscreen', '--set', 'FPS_LIMIT=30', '--profile', 'my saves']
+    if r.returncode != 7 or got != want:
+        sys.exit(f'play check ({entry}): exit {r.returncode}, game arguments {got}, wanted exit 7 and {want}\n'
+                 f'{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
+    print(f'play check: {entry} --play started the built game with its arguments and returned its exit code')
 
 
 def prove(out):
@@ -552,6 +622,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--out', type=Path, required=True, help='release folder (replaced)')
     ap.add_argument('--appimage', type=Path, help='also pack the folder as this AppImage')
+    ap.add_argument('--tarball', type=Path, help='also pack the folder as this .tar.gz (XCX-Setup/ inside)')
     ap.add_argument('--prove', action='store_true', help='only run the compile-and-probe check on an existing folder')
     args = ap.parse_args()
     out = args.out.resolve()
@@ -577,6 +648,8 @@ def main():
     mr.sizes(out)
     if args.appimage:
         write_appimage(out, args.appimage.resolve())
+    if args.tarball:
+        write_tarball(out, args.tarball.resolve())
 
 
 if __name__ == '__main__':

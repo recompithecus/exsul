@@ -1052,7 +1052,8 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
     if (g_spin_on < 0) {
         const char *e = cfg_get("XCX_SPIN_HANDOFF_US");
         g_spin_handoff_ns = (uint64_t)(e && *e ? atoll(e) : 50) * 1000;
-        g_spin_on = !(cfg_get("XCX_SPIN") && !cfg_bool("XCX_SPIN"));
+        const char *spin = cfg_get("XCX_SPIN");   // no row with a default: "0" turns it off, anything else leaves it on
+        g_spin_on = !(spin && !strcmp(spin, "0"));
     }
     t->sp_n++;
     t->sp_site = head;
@@ -1534,6 +1535,7 @@ static PlatIntr *ap_open_self(void) {
 static void thread_main(void *p) {
     RtThread *t = p;
     tcur = t;
+    rt_fast_cores();
     t->tid = plat_thread_id();
     PlatIntr *self = ap_open_self();
     lock();
@@ -1602,6 +1604,7 @@ void kern_main_stack(uint64_t *base, uint64_t *size) {
 static void guest_main(void *p) {
     void (*fn)(Cpu *) = (void (*)(Cpu *))p;
     Cpu *c;
+    rt_fast_cores();
     kern_main_thread(&c);
     if (!setjmp(tcur->exit_jmp)) fn(c);
     thread_finish(tcur);

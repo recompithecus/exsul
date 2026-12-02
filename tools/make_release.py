@@ -12,10 +12,11 @@ cached in toolchain/release-dl/ and checked against the sha256 in PINS; a mismat
                the installer is never run)
     llvm/      llvm-mingw, x86_64 only, the files clang and lld need to compile and link xcx.exe
     runtime/   libxcxrt.a and libxcxrt-v2.a (build_game.py --make-runtime-lib with llvm/, --cpu x86-64-v3 and -v2), the
-               runtime headers, romfs.c, patches.c and ov_zstd.c (compiled per install),
+               runtime headers, romfs.c, patches.c, ov_zstd.c and mod_menu_adapter.c (compiled per install),
                deps/ (headers and import libraries of SDL3, Opus, libvpx, Vulkan and VMA)
-    bin/       xcx_xlate.exe (+ .id), hactool.exe, SDL3.dll (upstream), libopus-0.dll, ninja.exe
-    recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, xcx.ini.example
+    bin/       xcx_xlate.exe (+ .id), hactool.exe, xcx-unpack.exe (tools/build_unpack.py), SDL3.dll (upstream),
+               libopus-0.dll, ninja.exe
+    recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, xcx.ini.example, docs/mods/, public API references and examples/mods/hello/
     VERSION    the repository's VERSION plus the commit, 0.1.0+973c626 (VERSION alone outside a git checkout); the
                installer's release string
     XCX-Setup.exe  installer/launcher/launcher.c built with llvm/ (-mwindows): starts python/pythonw.exe -m installer.gui
@@ -106,7 +107,7 @@ LLVM_SKIP_DIRS = {'aarch64-w64-mingw32', 'armv7-w64-mingw32', 'i686-w64-mingw32'
 LLVM_SKIP_SUFFIXES = {'.idl', '.tlb'}
 
 # tools/ files the installer steps run (and what they import), copied from the repo.
-TOOLS_FILES = ['build_game.py', 'build_shaders.py', 'check_content.py', 'extract.py', 'package_select.py', 'romfs_index.py']
+TOOLS_FILES = ['build_game.py', 'cfg_rows.py', 'build_shaders.py', 'check_content.py', 'extract.py', 'package_select.py', 'romfs_index.py', 'mod_support.py', 'cheats.py']
 TOOLS_DIRS = ['vendor/macnativegames', 'data']   # data/: expected hashes
 RUNTIME_LAYOUT = ROOT / 'tools' / 'runtime-layout'   # build_game.py --gen of libxcxrt.a
 # The runtime libraries a release ships, by build_game.py --cpu: the installer picks by the host's x86-64 level
@@ -115,7 +116,7 @@ RUNTIME_SUFFIXES = {'.h', '.inc', '.ico'}   # .ico: the installer window icon
 
 VERSION_TAG = 'upd'   # installer/layout.py version_tag: the generated/ and build/extracted/ name of 2.0.0
 EXPECTED = 'expected-xcx-2.0.0.json'
-PROBES = ['--probe-kernel', '--probe-vkexec', '--probe-nvn-tex', '--probe-shader']
+PROBES = ['--probe-kernel', '--probe-vkexec', '--probe-nvn-tex', '--probe-shader', '--probe-cheats']
 
 
 def sha256_file(path):
@@ -380,22 +381,47 @@ def take_prebuilt(out, src):
 
 # ---- runtime/, recomp/, tools/, data/ ---------------------------------------------------------------------------------
 
+PGO_SHIPPED = ROOT / 'tools' / 'data' / 'pgo'   # pgo-<version>.profdata.xz + .json (tools/pgo.py ship)
+
+
+def profile(version=VERSION_TAG):
+    """The shipped execution profile of an update (tools/pgo.py ship), None without one. A profile trained on another
+    recomp/ than this one still works but misses the functions whose generated C changed since: warn, so the next
+    release retrains (docs/building.md, "Profile-guided build")."""
+    p = PGO_SHIPPED / f'pgo-{version}.profdata.xz'
+    if not p.is_file():
+        print(f'make_release: no execution profile {p.name}: installs compile the game without one', file=sys.stderr)
+        return None
+    rec = PGO_SHIPPED / f'pgo-{version}.json'
+    record = json.loads(rec.read_text(encoding='utf-8')) if rec.is_file() else {}
+    tree = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD:recomp'], capture_output=True,
+                          text=True).stdout.strip()
+    if tree and record.get('recomp_tree') != tree:
+        print(f'make_release: warning: {p.name} was trained on recomp tree {record.get("recomp_tree", "unknown")[:12]}, '
+              f'this is {tree[:12]}: functions whose generated C changed build without a profile; retrain',
+              file=sys.stderr)
+    return p
+
+
 def runtime_lib(out, llvm):
     """Build libxcxrt.a, and libxcxrt-v2.a for CPUs without AVX2, with the folder's llvm/ and copy them, the headers and
-    the install-side sources into runtime/."""
+    the install-side sources into runtime/. The runtime compiles with the update's execution profile when there is one:
+    the training build instrumented it as well."""
     rt = out / 'runtime'
+    pgo = profile()
     for cpu, name in RUNTIME_LIBS:
         build = MAIN_ROOT / 'build' / 'release-check' / f'rtlib-{cpu}'
         run([sys.executable, ROOT / 'tools' / 'build_game.py', '--make-runtime-lib', '--version', VERSION_TAG,
              '--expected', ROOT / 'tools' / 'data' / EXPECTED, '--toolchain', llvm, '--cpu', cpu,
              '--deps', out / 'runtime' / 'deps', '--ninja', out / 'bin' / 'ninja.exe', '--gen', RUNTIME_LAYOUT,
-             '--out', build], env=clean_env(llvm / 'bin', out / 'bin'))
+             '--out', build, *(['--pgo', pgo] if pgo else [])], env=clean_env(llvm / 'bin', out / 'bin'))
         shutil.copy2(build / 'libxcxrt.a', rt / name)
     for p in sorted((ROOT / 'runtime').rglob('*')):
         if p.suffix in RUNTIME_SUFFIXES and p.is_file():
             (rt / p.relative_to(ROOT / 'runtime')).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, rt / p.relative_to(ROOT / 'runtime'))
-    for name in ('romfs.c', 'patches.c', 'ov_zstd.c'):   # build_game.py INSTALL_SIDE
+    from build_game import INSTALL_SIDE
+    for name in sorted(INSTALL_SIDE):
         shutil.copy2(ROOT / 'runtime' / name, rt / name)
 
 
@@ -408,7 +434,12 @@ def build_sources(out):
         copy_tree(ROOT / 'tools' / d, out / 'tools' / d, lambda r: '__pycache__' in r or r.endswith('.md'))
     copy_tree(ROOT / 'installer', out / 'installer', lambda r: '__pycache__' in r or r.startswith('launcher/'))
     shutil.copy2(ROOT / 'xcx.ini.example', out / 'xcx.ini.example')
-    shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', out / 'THIRD_PARTY_NOTICES.md')
+    shutil.copy2(ROOT / 'recomplauncher.json', out / 'recomplauncher.json')   # RecompLauncher reads it from the release
+    from mod_support import source_files
+    for src, relative in source_files(ROOT, development=True):
+        dest = out / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
     (out / 'VERSION').write_text(version() + '\n', encoding='utf-8')
 
 
@@ -461,6 +492,17 @@ def build_launcher(out, llvm):
          ROOT / 'installer' / 'launcher' / 'launcher.rc', '-o', res], env=env)
     run([llvm / 'bin' / 'clang.exe', '-O2', '-mwindows', '-Wall', '-Wl,-s', '-I', work,
          ROOT / 'installer' / 'launcher' / 'launcher.c', res, '-o', out / 'XCX-Setup.exe'], env=env)
+
+
+def build_unpack_tool(out, llvm):
+    """bin/xcx-unpack.exe, the mod manager's RAR reader (tools/build_unpack.py), and libarchive's licence. Built even
+    with --from: an earlier release may have none."""
+    import build_unpack
+    exe = build_unpack.build(llvm / 'bin' / 'clang.exe', out / 'bin' / 'xcx-unpack.exe',
+                             env=clean_env(llvm / 'bin'))
+    build_unpack.smoke(exe)
+    build_unpack.copy_license(out / 'licenses')
+    print(f'xcx-unpack: {exe.stat().st_size} bytes, reads the RAR5 test archives and refuses a symlink')
 
 
 # ---- checks ----------------------------------------------------------------------------------------------------------
@@ -524,13 +566,14 @@ def prove(out):
     chk = MAIN_ROOT / 'build' / 'release-check'
     check_runtime_layout(gen)
     env = clean_env(out / 'python', out / 'llvm' / 'bin', out / 'bin')
+    pgo = out / 'tools' / 'data' / 'pgo' / f'pgo-{VERSION_TAG}.profdata.xz'
     t0 = time.time()
     run([out / 'python' / 'python.exe', out / 'tools' / 'build_game.py', '--version', VERSION_TAG,
          '--expected', out / 'tools' / 'data' / EXPECTED, '--toolchain', out / 'llvm',
          '--deps', out / 'runtime' / 'deps', '--runtime', out / 'runtime', '--runtime-lib', out / 'runtime' / 'libxcxrt.a',
          '--ninja', out / 'bin' / 'ninja.exe', '--gen', gen, '--out', chk, '--exefs', ext / 'exefs', '--romfs', ext / 'romfs',
-         '--profile', chk / 'profile'], env=env)
-    print(f'prove: build {time.time() - t0:.0f} s')
+         '--profile', chk / 'profile', *(['--pgo', pgo] if pgo.is_file() else [])], env=env)
+    print(f'prove: build {time.time() - t0:.0f} s{" with the execution profile" if pgo.is_file() else ""}')
     for dll in ('SDL3.dll', 'libopus-0.dll'):
         shutil.copy2(out / 'bin' / dll, chk / dll)
     for dll in ('libc++.dll', 'libunwind.dll', 'libwinpthread-1.dll'):   # installer/layout.py release_dlls
@@ -582,6 +625,7 @@ def main():
     runtime_lib(out, llvm)
     build_sources(out)
     build_launcher(out, llvm)
+    build_unpack_tool(out, llvm)
     if not args.src:
         collect_licenses(out)
     check_folder(out)

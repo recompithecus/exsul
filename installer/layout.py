@@ -7,7 +7,7 @@ Release (docs/installer.md "Release layout"), root = the unpacked folder:
     recomp/, tools/         the lifter and the scripts; tools/data/expected-xcx-<version>.json for the base game and
                             each supported update (SUPPORTED)
     llvm/                   llvm-mingw (bin/clang.exe)
-    runtime/                libxcxrt.a (libxcxrt-v2.a for CPUs without AVX2), the headers, install-side sources (romfs.c, patches.c, ov_zstd.c) and the icon; runtime/deps/ holds
+    runtime/                libxcxrt.a (libxcxrt-v2.a for CPUs without AVX2), the headers, install-side sources (romfs.c, patches.c, ov_zstd.c, mod_menu_adapter.c) and the icon; runtime/deps/ holds
                             include/ + lib/ of Vulkan, SDL3, Opus, libvpx and VMA (build_game.py --deps)
     bin/                    xcx_xlate.exe (+ xcx_xlate.id), hactool.exe, ninja.exe, SDL3.dll, libopus-0.dll
     xcx.ini.example
@@ -76,6 +76,12 @@ class Layout:
     def runtime_lib_v2(self):
         """libxcxrt-v2.a beside libxcxrt.a: the runtime for x86-64-v2 CPUs (build_game.py --cpu x86-64-v2)."""
         return self.runtime_lib.with_name('libxcxrt-v2.a')
+
+    def pgo(self, version):
+        """The shipped execution profile the update's code compiles with (tools/data/pgo, tools/pgo.py ship), None
+        without one. Windows only: the profile's format belongs to the LLVM of the Windows toolchain."""
+        p = self.tools / 'data' / 'pgo' / f'pgo-{version_tag(version)}.profdata.xz'
+        return p if WIN and p.is_file() else None
 
     def expected(self, version):
         """The expected hashes of the base game (BASE) or an update."""
@@ -171,7 +177,7 @@ def dev_layout_posix(root):
         runtime=root / 'runtime', runtime_lib=root / 'build' / 'install-rtlib' / 'libxcxrt.a',
         ninja=Path(ninja) if ninja else root / 'toolchain' / 'ninja-missing',
         hactool=root / 'toolchain' / 'hactool' / 'hactool', xlate=root / 'build' / 'xlate' / 'xcx_xlate',
-        shader_list=None, ini_example=root / 'xcx.ini.example', temp=root / 'build' / 'install-temp')
+        ini_example=root / 'xcx.ini.example', temp=root / 'build' / 'install-temp')
 
 
 def find(root=None):
