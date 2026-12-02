@@ -11,7 +11,7 @@
 // dirty (gfx_window_mark_dirty), the next present (or gfx_window_resize) rebuilds it.
 //
 // The in-game menu (ui/menu.h) draws over the game image in the present's command buffer, after the blit. The window's
-// size and fullscreen state are the settings XCX_WINDOW_SIZE and XCX_FULLSCREEN, which the back end applies at start
+// size and window mode are the settings XCX_WINDOW_SIZE and XCX_FULLSCREEN, which the back end applies at start
 // and whenever a cfg_set changes them (window_settings_live -> gfx_window_apply_settings).
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +34,19 @@
 
 // ---- queue lock
 static PlatRMutex g_ql;
-void vk_queue_lock(void) { plat_rmutex_lock(&g_ql); }
+// XCX_TRACE=present: time spent waiting for the queue lock, the present fence, the acquire and vkQueuePresentKHR,
+// summed since the last present line (vk_present_times).
+static volatile uint64_t g_t_ql, g_t_fence, g_t_acq, g_t_qp, g_t_qp_max;
+void vk_queue_lock(void) {
+    if (!(rt_trace & RT_TRACE_PRESENT)) { plat_rmutex_lock(&g_ql); return; }
+    uint64_t t0 = kern_now_ns();
+    plat_rmutex_lock(&g_ql);
+    __atomic_fetch_add(&g_t_ql, kern_now_ns() - t0, __ATOMIC_RELAXED);
+}
+void vk_present_times(double out[5]) {
+    uint64_t *v[5] = {(uint64_t *)&g_t_ql, (uint64_t *)&g_t_fence, (uint64_t *)&g_t_acq, (uint64_t *)&g_t_qp, (uint64_t *)&g_t_qp_max};
+    for (int i = 0; i < 5; i++) out[i] = __atomic_exchange_n(v[i], 0, __ATOMIC_RELAXED) / 1e6;
+}
 void vk_queue_unlock(void) { plat_rmutex_unlock(&g_ql); }
 
 // ---- window state shared with the back end
@@ -65,9 +77,18 @@ void gfx_window_closed(void) {
     plat_exit(0);
 }
 
-// XCX_FULLSCREEN=1: borderless window over the monitor. XCX_WINDOW_SIZE=<w>x<h>: client area of the window (the
-// swapchain follows the window; the game image is scaled to it).
-int gfx_cfg_fullscreen(void) { return cfg_bool("XCX_FULLSCREEN"); }
+// XCX_FULLSCREEN: 0 a window, borderless a window without a frame over the monitor that the desktop still composes (the
+// taskbar and Alt+Tab come up over it), 1 the same window with the driver allowed to take the monitor for the swapchain
+// (exclusive fullscreen at the desktop's mode). Any other value counts as 1, as when the key was a switch.
+// XCX_WINDOW_SIZE=<w>x<h>: client area of the window (the swapchain follows the window; the game image is scaled to it).
+int gfx_cfg_window_mode(void) {
+    const char *v = cfg_value("XCX_FULLSCREEN");
+    return !strcmp(v, "0") ? GFX_WINDOWED : !strcmp(v, "borderless") ? GFX_BORDERLESS : GFX_FULLSCREEN;
+}
+
+const char *gfx_window_mode_value(int mode) {
+    return mode == GFX_BORDERLESS ? "borderless" : mode == GFX_FULLSCREEN ? "1" : "0";
+}
 
 void gfx_cfg_window_size(int *w, int *h) {
     int x = 0, y = 0;
@@ -94,6 +115,7 @@ static VkSwapchainKHR g_sc;
 static VkFormat g_sc_fmt;
 static int g_sc_hdr;                        // HDR10 (XCX_HDR, vk_hdr.c): PQ code values in Rec. 2020
 static VkExtent2D g_sc_ext;
+static int g_sc_client[2];                  // the window client size the swapchain was made for
 static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR
 static uint32_t g_sc_n;
 static VkImage g_sc_img[MAX_IMAGES];
@@ -104,7 +126,12 @@ static struct { VkImage src; VkImageLayout layout; VkFormat fmt; int w, h, crop[
 static VkCommandPool g_pool;
 static VkCommandBuffer g_cb[FRAMES];
 static VkFence g_fence[FRAMES];
+// The full overlay's present time: a timestamp at the start and the end of each slot's command buffer, read once its
+// fence has signalled (perf_present_gpu). g_ts_pool is made at the first timed present; 0 on a queue without timestamps.
+static VkQueryPool g_ts_pool;
+static int g_ts_tried, g_ts_written[FRAMES];
 static VkSemaphore g_acquire[FRAMES];
+static VkFence g_acquire_fence[FRAMES];   // signalled with g_acquire: the CPU waits for the image (present_image)
 static unsigned g_frame;
 static int g_capture;
 static VkBuffer g_cap_buf;
@@ -261,8 +288,12 @@ static void flip_locked(void) {
                            .pWaitSemaphores = &g_render_done[g_flip_idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &g_flip_idx};
     vk_queue_lock();
+    uint64_t t0 = kern_now_ns();
     VkResult r = vkQueuePresentKHR(vk_ctx()->gfx_queue, &pi);
+    uint64_t dt = kern_now_ns() - t0;
     vk_queue_unlock();
+    g_t_qp += dt;
+    if (dt > g_t_qp_max) g_t_qp_max = dt;
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
 }
@@ -277,7 +308,20 @@ static void free_capture(void) {
 }
 
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
+// The dirty mark is taken before the window's size is read, not cleared at the end: the window thread may resize the
+// window while the swapchain is made (the fullscreen switch at the first activation lands in the device wait and
+// vkCreateSwapchainKHR), and clearing the mark afterwards lost that resize. NVIDIA's native Vulkan present on Windows
+// does not report the old size as out of date, so the swapchain stayed at the windowed client size (2560x1421 on a
+// 1440p monitor) in fullscreen (issue #148). A failed build puts the mark back.
+static int create_swapchain_once(void);
 static int create_swapchain(void) {
+    plat_xchg32(&g_dirty, 0);
+    int ok = create_swapchain_once();
+    if (!ok) plat_xchg32(&g_dirty, 1);
+    return ok;
+}
+
+static int create_swapchain_once(void) {
     flip_locked();   // the acquired image goes out before its swapchain is replaced
     VkCtx *c = vk_ctx();
     VkSurfaceCapabilitiesKHR caps;
@@ -300,7 +344,12 @@ static int create_swapchain(void) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
-    uint32_t count = caps.minImageCount + 1;
+    // Two more than the minimum, so the image an acquire returns is usually free already (present_image waits for it):
+    // with one more, FIFO at the frame limit of the refresh rate gave 7.8 ms of present waits per frame and paired
+    // frames (issue 106); with two, none. XCX_SWAPCHAIN_IMAGES sets the count.
+    uint32_t count = caps.minImageCount + 2;
+    int want_n = cfg_int("XCX_SWAPCHAIN_IMAGES");
+    if (want_n > 0) count = (uint32_t)want_n < caps.minImageCount ? caps.minImageCount : (uint32_t)want_n;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
 
@@ -314,7 +363,7 @@ static int create_swapchain(void) {
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
-        .oldSwapchain = old};
+        .oldSwapchain = old, .pNext = wsys_swapchain_next()};
     VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
@@ -332,6 +381,9 @@ static int create_swapchain(void) {
     g_sc_hdr = hdr;
     vk_hdr_set_active(hdr);
     if (hdr) vk_hdr_metadata(g_sc, 1);
+    if (g_sc_ext.width && (ext.width != g_sc_ext.width || ext.height != g_sc_ext.height))
+        rt_log("gfx: swapchain %ux%u (window %dx%d)", ext.width, ext.height, cw, ch);   // the first one: gfx_window_start
+    rt_log("gfx: swapchain of %u images (minimum %u)", count, caps.minImageCount);
     g_sc_ext = ext;
     g_sc_n = MAX_IMAGES;
     vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
@@ -345,7 +397,7 @@ static int create_swapchain(void) {
     }
     free_capture();
     vk_queue_unlock();
-    plat_xchg32(&g_dirty, 0);
+    g_sc_client[0] = cw, g_sc_client[1] = ch;
     return 1;
 }
 
@@ -534,33 +586,96 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
     out[0] = (dw - out[2]) / 2, out[1] = (dh - out[3]) / 2;
 }
 
+// XCX_PRESENT_WAIT: cpu (default) the CPU waits for the acquired swapchain image, then the submission waits for it
+// before its first command; gpu the submission alone waits; copy the submission waits at the copy (before issue 148).
+enum { PW_CPU, PW_GPU, PW_COPY };
+static int present_wait_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = cfg_get("XCX_PRESENT_WAIT");
+        mode = e && !strcmp(e, "copy") ? PW_COPY : e && !strcmp(e, "gpu") ? PW_GPU : PW_CPU;
+        rt_log("gfx: the present waits for the swapchain image %s (XCX_PRESENT_WAIT)",
+               mode == PW_COPY ? "at the copy" : mode == PW_GPU ? "on the GPU before its first command"
+                                                                : "on the CPU, then before its first command");
+    }
+    return mode;
+}
+
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
     int general = layout == VK_IMAGE_LAYOUT_GENERAL;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     flip_locked();
+    // A client size other than the one the swapchain was made for rebuilds it too, should a resize ever reach the
+    // window without its WM_SIZE mark (GetClientRect reads the window's own record, no message to the window thread).
+    if (g_sc && !plat_cas32(&g_dirty, 0, 0) && !wsys_minimized()) {
+        int cw = 0, ch = 0;
+        wsys_client_size(&cw, &ch);
+        if (cw > 0 && ch > 0 && (cw != g_sc_client[0] || ch != g_sc_client[1])) plat_xchg32(&g_dirty, 1);
+    }
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
     if (wsys_minimized() || !g_sc) goto out;
 
     unsigned slot = g_frame % FRAMES;
-    if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+    uint64_t tf = kern_now_ns();
+    VkResult fr = vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
+    uint64_t ta = kern_now_ns();
+    g_t_fence += ta - tf;
+    if (fr != VK_SUCCESS) {
         rt_log("gfx: present fence wait timed out");
         goto out;
     }
     uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    VkFence af = present_wait_mode() == PW_CPU ? g_acquire_fence[slot] : VK_NULL_HANDLE;
+    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], af, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
-        r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], af, &idx);
     }
+    // The CPU waits until the display gave the image back before anything is submitted. A FIFO or mailbox swapchain
+    // may hand out an image the presentation engine still holds; a submission that waits for it on the GPU holds up the
+    // one graphics queue, and with it the next frame's rendering and its copies of guest memory (vk_sync.c). With the
+    // frame limit at the refresh rate and the replay on the game's thread, FIFO showed frames in pairs (2.6 ms, then
+    // 25-40 ms) at about half the frame rate of an immediate swapchain (issue 106). Waiting here holds the present
+    // thread instead, and through vk_present_drain the game's next submission: the back-pressure lands between frames,
+    // as with a blocking vsync present.
+    if (af && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) {
+        if (vkWaitForFences(c->device, 1, &af, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+            rt_log("gfx: swapchain image wait timed out");   // the fence is still pending: the device is gone
+            goto out;
+        }
+        vkResetFences(c->device, 1, &af);
+    }
+    g_t_acq += kern_now_ns() - ta;
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
     if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     vkResetFences(c->device, 1, &g_fence[slot]);
+    if (g_ts_written[slot]) {   // the fence has signalled: that submission's timestamps are there
+        uint64_t ts[2];
+        if (vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof ts, ts, sizeof *ts, VK_QUERY_RESULT_64_BIT) ==
+                VK_SUCCESS && ts[1] > ts[0])
+            perf_present_gpu((uint64_t)((double)(ts[1] - ts[0]) * c->props.limits.timestampPeriod));
+        g_ts_written[slot] = 0;
+    }
+    if (!g_ts_tried && perf_gpu_timing()) {
+        g_ts_tried = 1;
+        uint32_t nq = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(c->phys, &nq, NULL);
+        VkQueueFamilyProperties qp[16];
+        if (nq > 16) nq = 16;
+        vkGetPhysicalDeviceQueueFamilyProperties(c->phys, &nq, qp);
+        VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                    .queryCount = 2 * FRAMES};
+        if (c->gfx_family >= nq || !qp[c->gfx_family].timestampValidBits || c->props.limits.timestampPeriod <= 0 ||
+            vkCreateQueryPool(c->device, &qi, NULL, &g_ts_pool) != VK_SUCCESS)
+            g_ts_pool = VK_NULL_HANDLE;
+    }
+    int timed = g_ts_pool && perf_gpu_timing();
     if (g_sc_hdr) vk_hdr_metadata(g_sc, 0);   // a changed peak or white goes to the display
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete
         g_th_tag[g_th_pending[slot] % (uint64_t)g_th_n] = g_th_pending[slot];
@@ -590,6 +705,10 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     vkBeginCommandBuffer(cb, &bi);
     uint64_t crumb = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     vk_crumb(cb, VK_CRUMB_PRESENT, crumb);
+    if (timed) {
+        vkCmdResetQueryPool(cb, g_ts_pool, 2 * slot, 2);
+        vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_ts_pool, 2 * slot);
+    }
     VkImage dst = g_sc_img[idx];
     sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -675,11 +794,18 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         record_thumb(cb, dst, slot);
     }
     sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    if (timed) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_ts_pool, 2 * slot + 1);
     vk_crumb(cb, VK_CRUMB_PRESENT_END, crumb);
     vkEndCommandBuffer(cb);
 
+    // Nothing in the command buffer starts before the swapchain image is free. With the wait at the copy only, the HDR
+    // encode (a compute pass, the first command) could start and the GPU then sit inside this submission until the image
+    // came back, which Windows counts as the game's GPU use (issue 148: 34 % to 81 % at the same work and power).
+    // XCX_PRESENT_WAIT=copy keeps the old wait at the copy, =gpu the wait on the GPU alone, for comparison.
+    int wait_at_copy = present_wait_mode() == PW_COPY;
     VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
-                                  .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
+                                  .stageMask = wait_at_copy ? VK_PIPELINE_STAGE_2_TRANSFER_BIT
+                                                            : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
                                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
@@ -690,6 +816,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
+        g_ts_written[slot] = timed;
         g_flip_on = 1;
         g_flip_idx = idx;
         if (!defer) flip_locked();
@@ -763,8 +890,13 @@ void gfx_window_release_vk(void) {
         free_thumbs();
         for (int i = 0; i < FRAMES; i++) {
             vkDestroySemaphore(c->device, g_acquire[i], NULL);
+            vkDestroyFence(c->device, g_acquire_fence[i], NULL);
             vkDestroyFence(c->device, g_fence[i], NULL);
+            g_ts_written[i] = 0;
         }
+        if (g_ts_pool) vkDestroyQueryPool(c->device, g_ts_pool, NULL);
+        g_ts_pool = VK_NULL_HANDLE;
+        g_ts_tried = 0;
         for (uint32_t i = 0; i < g_sc_n; i++) {
             vkDestroySemaphore(c->device, g_render_done[i], NULL);
             if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
@@ -800,6 +932,8 @@ void gfx_window_start(void) {
         for (int i = 0; i < FRAMES; i++) {
             vkCreateFence(c->device, &fi, NULL, &g_fence[i]);
             vkCreateSemaphore(c->device, &semi, NULL, &g_acquire[i]);
+            VkFenceCreateInfo afi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            vkCreateFence(c->device, &afi, NULL, &g_acquire_fence[i]);
         }
         g_frame = 0;
         g_started = 1;

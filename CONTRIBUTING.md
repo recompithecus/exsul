@@ -33,6 +33,8 @@ Use the issue form. Include the port version and game update from the title line
 - One topic per pull request.
 - Describe the problem, then what changed.
 - Say how you tested it: which version, which scene, how long.
+- Add `changelog/<pull request number>.md` with an area and one or two lines for the release notes
+  ([changelog/README.md](changelog/README.md)).
 - A change to the lifter (`recomp/`) or the CPU headers passes the differential tests in [docs/building.md](docs/building.md), "Checks".
 - Commit messages are plain sentences, without `feat:` or other prefixes.
 - AI-assisted code is welcome. You are responsible for having read and run it.
@@ -41,3 +43,5 @@ Use the issue form. Include the port version and game update from the title line
 
 - Code, comments, commit messages and documentation are in English.
 - Generated code is never edited by hand: change the generator.
+- Build and try a change with `tools/dev_build.py`: one command, and only what changed is rebuilt
+  ([docs/building.md](docs/building.md#dev-builds-in-one-command), "Dev builds in one command").

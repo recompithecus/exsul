@@ -13,3 +13,42 @@ jobs:
         with:
           python-version: "3.12"
       - run: python tools/check_content.py
+      # Day length's clock arithmetic on a simulated game clock (runtime/day_length.h through tests/day_length_check.c)
+      # and every settings description in every menu language fitting the menu's description pane. The runner's clang;
+      # a skip for want of it fails (it would be a pass that tested nothing). No game files.
+      - name: Day length and menu text tests
+        env:
+          XCX_CLANG: clang
+          XCX_REQUIRE_CLANG: "1"
+        run: |
+          clang --version
+          python tests/day_length_test.py -v
+          python tests/menu_text_test.py -v
+          python tests/cfg_rows_test.py -v
+          python tests/release_tools_test.py -v
+      # xcx.ini.example and the settings rows (runtime/cfg_rows/) agree on every key's section. No game files.
+      - name: Example ini sections test
+        run: python tests/ini_sections_test.py -v
+      # gen.py --emit-cache against full lifts of a small module the test builds. No game files.
+      - name: Lifter emit cache test
+        run: |
+          python -m pip install numpy==2.5.4 lz4==4.4.5
+          python tests/emit_cache_test.py -v
+      # tools/gather_changelog.py on sample files, and every changelog/<PR>.md in the repository parses. No game files.
+      - name: Changelog test
+        run: python tests/changelog_test.py -v
+      # Every call into the test hooks is behind TEST_HOOKS_ON() (runtime/test_hooks.h), so they cost nothing while no
+      # test key is set. No game files.
+      - name: Test hooks gate test
+        run: python tests/test_hooks_gate_test.py -v
+      # tools/run_game.py's checks before it deletes or locks anything, its log checks and its run folder guard, with a
+      # fake exe and temporary folders. No game files.
+      - name: run_game.py test
+        run: python tests/run_game_test.py -v
+      # The game side of Day length and of Dawn and dusk / Night darkness, which only the whole game build links.
+      # -Wno-bitwise-instead-of-logical: Ubuntu's clang warns on runtime/simd_fp.h (macro FOK, through host.h).
+      - name: Compile the Day and night runtime files
+        run: clang -std=gnu11 -fsyntax-only -Wall -Wextra -Werror -Wno-bitwise-instead-of-logical -Iruntime runtime/day_length.c runtime/dawn_dusk.c
+      # tools/dev_build.py's lift key, its fallbacks and its install, with stand-ins for the tools it runs. No game files.
+      - name: Dev build test
+        run: python tests/dev_build_test.py -v

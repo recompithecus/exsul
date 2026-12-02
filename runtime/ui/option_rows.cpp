@@ -14,6 +14,7 @@
 #include "imgui_internal.h"   // SetKeyOwner, SetFocusID, NavCursorVisible
 
 #include "ui/option_rows.h"
+#include "test_hooks.h"
 
 extern "C" {
 #include "cfg.h"
@@ -34,14 +35,22 @@ static bool g_held;                      // the last row's left / right has been
 static float g_bottom;                   // opt_reserve_bottom: kept free under the panes
 static bool g_disable_next;              // opt_disable_next: the next row is greyed out with g_disable_note
 static UiTextId g_disable_note;
+static bool g_indent_next;               // opt_indent_next: the next row is a sub-row
+// The rows of this frame's page: how many, which one has the controller / keyboard cursor (-1 none) and its id, and the
+// row that had it last frame (opt_end scrolls to the page's ends when the cursor arrives on its first or last row).
+static int g_rows, g_cursor_row;
+static ImGuiID g_cursor_id, g_cursor_last;
 
 // The description pane: this frame's hovered and selected rows, the page's first row, and the last one shown.
-struct Desc { char text[512]; };
+// 1024 bytes: the longest Russian descriptions are over 500, and a cut value or label is added under them whole
+struct Desc { char text[1024]; };
 static Desc g_hover, g_focus, g_first, g_shown;
 
 // disabled: the note of a row opt_disable_next greyed out, else NULL.
+static const char *g_own_label, *g_own_desc;   // opt_row_text: this row's own text in place of its UiTextIds
+
 static void desc_set(Desc &d, UiTextId desc, const char *key, const CfgMeta *m, const char *disabled) {
-    int n = snprintf(d.text, sizeof d.text, "%s", menu_text(desc));
+    int n = snprintf(d.text, sizeof d.text, "%s", g_own_desc ? g_own_desc : menu_text(desc));
     if (n < 0 || n >= (int)sizeof d.text) return;
     if (disabled)
         snprintf(d.text + n, sizeof d.text - n, "\n\n%s", disabled);
@@ -55,6 +64,8 @@ void opt_focus_first(void) { g_focus_req = true; }
 
 void opt_focus_key(const char *key) { snprintf(g_focus_key, sizeof g_focus_key, "%s", key); }
 
+bool opt_focus_pending(void) { return g_focus_key[0] != 0; }
+
 void opt_reserve_bottom(float h) { g_bottom = h; }
 
 void opt_disable_next(UiTextId note) {
@@ -62,12 +73,18 @@ void opt_disable_next(UiTextId note) {
     g_disable_note = note;
 }
 
+void opt_indent_next(void) { g_indent_next = true; }
+
+static void geom_page(const char *id);   // test hooks: XCX_MENU_GEOM
+
 void opt_begin(const char *id, float scale) {
+    if (TEST_HOOKS_ON()) geom_page(id);
     g_scale = scale;
     g_take_first = g_focus_req;
     g_focus_req = false;
     if (g_take_first) ImGui::NavMoveRequestCancel();   // this frame's move goes to the first row instead
     g_hover.text[0] = g_focus.text[0] = g_first.text[0] = 0;
+    g_rows = 0, g_cursor_row = -1, g_cursor_id = 0;
     ImVec2 avail = ImGui::GetContentRegionAvail();
     avail.y -= g_bottom;
     ImGui::PushID(id);
@@ -77,6 +94,14 @@ void opt_begin(const char *id, float scale) {
 
 void opt_end(void) {
     ImGui::PopStyleVar();
+    // Moving the cursor scrolls just far enough to show the row, which leaves the text above the first row (a page's
+    // note, a heading) or under the last one (the Cheats tab's build id) out of view at the ends of the list: arriving on
+    // the first or last row scrolls the whole way. Only on arrival, so the mouse wheel still scrolls freely after it.
+    if (g_cursor_id && g_cursor_id != g_cursor_last) {
+        if (g_cursor_row == 0) ImGui::SetScrollY(0);
+        else if (g_cursor_row == g_rows - 1) ImGui::SetScrollY(ImGui::GetScrollMaxY());
+    }
+    g_cursor_last = g_cursor_id;
     ImGui::EndChild();
     // the hovered row (mouse) wins, else the selected one (controller), else the last shown, else the first row
     if (g_hover.text[0]) g_shown = g_hover;
@@ -105,7 +130,137 @@ struct RowView {
     bool is_default;     // the value is the setting's default: the "default" mark, the value not highlighted
     bool arrows;         // a stepper: < value >, the arrows click too
     const char *note;    // under the value instead of the "default" mark; NULL for none
+    bool column;         // the value sits in the fixed value column (steppers and toggles), else right-aligned
 };
+
+// The value column of a stepper or toggle row of width w: the same width on every row, so the arrows of all rows line up
+// and stay put while the value changes.
+static float value_column(float w, float fs) { return floorf(fmaxf(w * 0.32f, fs * 6.0f)); }
+
+// The size (at most fs, at least min_scale x fs) at which t fits in room, and its width there (*tw: still more than
+// room when it doesn't fit at min_scale). Smaller in steps: the width does not scale exactly with the size (glyph
+// advances are rounded per size), so one proportional guess can come out a few pixels too wide.
+static float fit_size(ImFont *font, float fs, float room, const char *t, float min_scale, float *tw) {
+    float size = fs;
+    *tw = font->CalcTextSizeA(size, FLT_MAX, 0, t).x;
+    while (*tw > room && size > fs * min_scale) {
+        size = fmaxf(size * fminf(0.97f, room / *tw), fs * min_scale);
+        *tw = font->CalcTextSizeA(size, FLT_MAX, 0, t).x;
+    }
+    return size;
+}
+
+// t in [x0, x0 + room] on the line at y (font size fs), centred (a value) or left-aligned (a label): too wide for the
+// room, it is drawn smaller, down to 75 %, and below that cut short with "...". Returns true when it was cut, so the
+// row can show it whole in the description pane.
+static float g_shrink_size, g_shrink_width;   // test hooks: the last shrink_text's size (over fs) and drawn width
+
+static bool shrink_text(ImDrawList *dl, float x0, float room, float y, float fs, ImU32 col, const char *t, bool centred) {
+    ImFont *font = ImGui::GetFont();
+    float tw, size = fit_size(font, fs, room, t, 0.75f, &tw);
+    float ty = y + (fs - size) * 0.6f;   // a smaller size sits on about the same baseline
+    if (TEST_HOOKS_ON()) g_shrink_size = size / fs, g_shrink_width = tw;   // XCX_MENU_GEOM
+    if (tw <= room) {
+        dl->AddText(font, size, ImVec2(centred ? x0 + (room - tw) * 0.5f : x0, ty), col, t);
+        return false;
+    }
+    float dots = font->CalcTextSizeA(size, FLT_MAX, 0, "...").x;
+    if (room < dots) return true;   // not even the dots fit (a very narrow window): nothing, the pane shows it
+    // the cut: as much as fits before the dots (one measurement that stops there), back to a whole UTF-8 character and
+    // without trailing spaces
+    const char *end = t;
+    font->CalcTextSizeA(size, room - dots, 0, t, NULL, &end);
+    char buf[256];
+    size_t n = (size_t)(end - t);
+    if (n > sizeof buf - 4) n = sizeof buf - 4;
+    while (n > 0 && ((unsigned char)t[n] & 0xC0) == 0x80) n--;
+    while (n > 0 && t[n - 1] == ' ') n--;
+    memcpy(buf, t, n);
+    memcpy(buf + n, "...", 4);
+    tw = font->CalcTextSizeA(size, FLT_MAX, 0, buf).x;
+    if (TEST_HOOKS_ON()) g_shrink_width = tw;
+    dl->AddText(font, size, ImVec2(centred ? x0 + (room - tw) * 0.5f : x0, ty), col, buf);
+    return true;
+}
+
+// ---- test hooks (test_hooks.h): the value column as drawn (XCX_MENU_GEOM log lines, opt_row_arrow for the plan's click)
+struct RowGeom {
+    char key[64];
+    bool arrows;
+    float lx, rx, aw, cy;   // the left arrow's left edge, the right arrow's, the arrow width, their middle line
+    int frame;              // ImGui frame it was drawn in
+    uint32_t logged;        // hash of the last logged line; 0 none on this page yet
+};
+enum { GEOM_MAX = 256 };
+static RowGeom g_geom[GEOM_MAX];
+static int g_ngeom;
+static char g_geom_page[32];
+static char g_geom_line[512];   // geom_note's half of the row's line, finished by geom_label
+static char g_geom_value[256];
+
+static bool geom_on(void) {
+    static int on = -1;
+    if (on < 0) on = test_key_set("XCX_MENU_GEOM");   // set as every test key is (test_hooks.c)
+    return on;
+}
+
+static RowGeom *geom_slot(const char *key, bool add) {
+    for (int i = 0; i < g_ngeom; i++)
+        if (!strcmp(g_geom[i].key, key)) return &g_geom[i];
+    if (!add) return NULL;
+    if (g_ngeom >= GEOM_MAX) {
+        static int told;
+        if (!told++) rt_log("menu: row geom: more than %d rows; the others are not logged", GEOM_MAX);
+        return NULL;
+    }
+    RowGeom *g = &g_geom[g_ngeom++];
+    memset(g, 0, sizeof *g);
+    snprintf(g->key, sizeof g->key, "%s", key);
+    return g;
+}
+
+// A page started (opt_begin): with the log on, every row of the new page logs its line again.
+static void geom_page(const char *id) {
+    if (!geom_on() || !strcmp(id, g_geom_page)) return;
+    snprintf(g_geom_page, sizeof g_geom_page, "%s", id);
+    for (int i = 0; i < g_ngeom; i++) g_geom[i].logged = 0;
+    rt_log("menu: row geom page %s", id[0] == '#' && id[1] == '#' ? id + 2 : id);
+}
+
+static void geom_note(const char *key, bool arrows, float lx, float rx, float aw, float vl, float vr, float cy,
+                      const char *value, float size, float width, bool cut, bool sel, bool desc, bool sub) {
+    RowGeom *g = geom_slot(key, true);
+    if (!g) return;
+    g->arrows = arrows, g->lx = lx, g->rx = rx, g->aw = aw, g->cy = cy, g->frame = ImGui::GetFrameCount();
+    // x only (scrolling moves y), so a line is logged when something a test checks changes
+    snprintf(g_geom_line, sizeof g_geom_line, "arrows %s %.1f %.1f column %.1f %.1f size %.0f width %.1f cut %d sel %d "
+             "desc %d sub %d", arrows ? "yes" : "no", lx, rx + aw, vl, vr, size * 100, width, cut, sel, desc, sub);
+    snprintf(g_geom_value, sizeof g_geom_value, "%s", value);
+}
+
+// The label half: its size, width and room, cut or not, whether the description shows it whole; logs the whole line.
+static void geom_label(const char *key, float size, float width, bool cut, float room, bool desc) {
+    RowGeom *g = geom_slot(key, false);
+    if (!g || !g_geom_line[0]) return;
+    char line[768];
+    snprintf(line, sizeof line, "%s label %.0f %.1f %.1f %d %d value '%s'", g_geom_line, size * 100, width, room, cut, desc,
+             g_geom_value);
+    g_geom_line[0] = 0;
+    uint32_t h = 2166136261u;
+    for (const char *s = line; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
+    if (!h) h = 1;
+    if (h == g->logged) return;
+    g->logged = h;
+    rt_log("menu: row geom %s: %s", key, line);
+}
+
+bool opt_row_arrow(const char *key, int dir, float *x, float *y) {
+    const RowGeom *g = geom_slot(key, false);
+    if (!g || !g->arrows || g->frame < ImGui::GetFrameCount() - 1) return false;
+    *x = dir < 0 ? g->lx + g->aw * 0.5f : g->rx + g->aw * 0.5f;
+    *y = g->cy;
+    return true;
+}
 
 // One row: draws it, handles A / click and left / right while selected. Returns 2 (A / click), -1 / +1 (left / right) or
 // 0; always 0 for a row the environment fixes (greyed out, still selectable so its description shows).
@@ -115,6 +270,9 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v)
     g_disable_next = false;
     bool off = disabled || cfg_from_env(key) != 0;
     ImGui::PushID(key);
+    float indent = g_indent_next ? 30 * g_scale : 0;   // a sub-row: inset, joined to the row above by a connector
+    g_indent_next = false;
+    if (indent) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + indent);
     ImVec2 p = ImGui::GetCursorScreenPos();
     // h whole pixels: ImGui truncates cursor positions, which rounds a fractional height the other way above the window's
     // top (negative y), so the page grew a pixel per row scrolled out and a row scrolled to the bottom was cut off
@@ -146,13 +304,23 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v)
             ImGui::SetKeyOwner(k, ImGui::GetItemID());
         }
     }
-    if (foc) desc_set(g_focus, desc, key, m, disabled);
+    if (foc) {
+        desc_set(g_focus, desc, key, m, disabled);
+        g_cursor_row = g_rows, g_cursor_id = ImGui::GetItemID();
+    }
+    g_rows++;
     if (hov) desc_set(g_hover, desc, key, m, disabled);
     if (!g_first.text[0]) desc_set(g_first, desc, key, m, disabled);
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImFont *font = ImGui::GetFont();
     float r = 9 * g_scale, pad = 16 * g_scale, small = fs * 0.72f;
+    if (indent) {   // from under the row above (its bottom edge, the spacing above this row) to this row's left edge
+        float cx = p.x - indent * 0.5f, top = p.y - ImGui::GetStyle().ItemSpacing.y, mid = p.y + h * 0.5f;
+        ImU32 lc = IM_COL32(90, 220, 245, 150);
+        dl->AddLine(ImVec2(cx, top), ImVec2(cx, mid), lc, 1.5f * g_scale);
+        dl->AddLine(ImVec2(cx, mid), ImVec2(p.x, mid), lc, 1.5f * g_scale);
+    }
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov || foc ? IM_COL32(255, 255, 255, 22) : IM_COL32(0, 0, 0, 40), r);
     dl->AddRect(p, ImVec2(p.x + w, p.y + h),
                 hov || foc ? (off ? IM_COL32(90, 220, 245, 120) : kAccent) : IM_COL32(255, 255, 255, off ? 18 : 38), r, 0,
@@ -160,35 +328,68 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v)
     float ty = p.y + fs * 0.25f, ny = p.y + fs * 1.3f;   // the label line and the note line under it
     float right = p.x + w - pad;                         // the value's right edge
     float value_left = right;
-    if (v.arrows && v.value[0]) {   // < value >, drawn (the font has no arrow glyphs); a click on one steps
-        float aw = fs * 0.42f, gap = fs * 0.55f, cy = ty + fs * 0.52f;
-        float rx = right - aw, lx = rx - gap - ImGui::CalcTextSize(v.value).x - gap - aw;
-        ImU32 ac = off ? kGrey : hov || foc ? kAccent : IM_COL32(160, 178, 190, 255);
-        dl->AddTriangleFilled(ImVec2(lx, cy), ImVec2(lx + aw, cy - aw * 0.75f), ImVec2(lx + aw, cy + aw * 0.75f), ac);
-        dl->AddTriangleFilled(ImVec2(rx + aw, cy), ImVec2(rx, cy - aw * 0.75f), ImVec2(rx, cy + aw * 0.75f), ac);
-        if (clicked && !off) {
-            float mx = ImGui::GetIO().MousePos.x;
-            if (mx >= lx - gap && mx <= lx + aw + gap) step = -1;
-            else if (mx >= rx - gap && mx <= rx + aw + gap) step = 1;
+    ImU32 vc = off ? kGrey : v.is_default ? IM_COL32(195, 212, 222, 255) : IM_COL32(255, 255, 255, 255);
+    if (v.column && v.value[0]) {
+        // < value >, or a toggle's value without the arrows, in the fixed column (value_column): the arrows are drawn
+        // (the font has no arrow glyphs) at the same place on every row, and a click on one steps
+        float aw = fs * 0.42f, gap = fs * 0.55f, cy = ty + fs * 0.52f, col = value_column(w + indent, fs);   // a sub-row's too
+        float rx = right - aw, vr = rx - gap, vl = vr - col, lx = vl - gap - aw;
+        if (v.arrows) {
+            ImU32 ac = off ? kGrey : hov || foc ? kAccent : IM_COL32(160, 178, 190, 255);
+            dl->AddTriangleFilled(ImVec2(lx, cy), ImVec2(lx + aw, cy - aw * 0.75f), ImVec2(lx + aw, cy + aw * 0.75f), ac);
+            dl->AddTriangleFilled(ImVec2(rx + aw, cy), ImVec2(rx, cy - aw * 0.75f), ImVec2(rx, cy + aw * 0.75f), ac);
+            if (clicked && !off) {
+                float mx = ImGui::GetIO().MousePos.x;
+                if (mx >= lx - gap && mx <= lx + aw + gap) step = -1;
+                else if (mx >= rx - gap && mx <= rx + aw + gap) step = 1;
+            }
         }
-        right = rx - gap;
-        value_left = lx;
-    }
-    if (v.value[0]) {
+        bool vcut = shrink_text(dl, vl, col, ty, fs, vc, v.value, true);
+        if (vcut) {   // cut short: the description pane shows it whole
+            Desc *shown[] = {hov ? &g_hover : NULL, foc ? &g_focus : NULL};
+            for (Desc *d : shown) {
+                if (!d) continue;
+                size_t n = strlen(d->text);
+                snprintf(d->text + n, sizeof d->text - n, "\n\n%s", v.value);
+            }
+        }
+        if (v.note || v.is_default) {   // under the value, centred with it
+            const char *t = v.note ? v.note : menu_text(UI_MENU_DEFAULT_MARK);
+            float tw = font->CalcTextSizeA(small, FLT_MAX, 0, t).x;
+            dl->AddText(font, small, ImVec2(vl + (col - tw) * 0.5f, ny), v.note ? IM_COL32(220, 170, 100, 255) : kDim, t);
+        }
+        // a toggle's label may run up to its value's text: no arrows there, and On / Off is short
+        value_left = v.arrows ? lx : vl + (col - fminf(col, ImGui::CalcTextSize(v.value).x)) * 0.5f;
+        if (TEST_HOOKS_ON() && geom_on()) {   // XCX_MENU_GEOM (logged by geom_label once the label is drawn)
+            const Desc &d = hov ? g_hover : g_focus;
+            bool desc = (hov || foc) && strstr(d.text, v.value) != NULL;
+            // g_shrink_*: the value's size from the shrink_text call above (nothing in between draws shrunk text)
+            geom_note(key, v.arrows, lx, rx, aw, vl, vr, cy, v.value, g_shrink_size, g_shrink_width, vcut, hov || foc, desc,
+                      indent > 0);
+        }
+    } else if (v.value[0]) {   // a button's value, right-aligned
         float vx = right - ImGui::CalcTextSize(v.value).x;
-        dl->AddText(ImVec2(vx, ty), off ? kGrey : v.is_default ? IM_COL32(195, 212, 222, 255) : IM_COL32(255, 255, 255, 255),
-                    v.value);
-        if (!v.arrows) value_left = vx;
+        dl->AddText(ImVec2(vx, ty), vc, v.value);
+        value_left = vx;
     }
-    if (v.note || v.is_default) {   // under the value, right-aligned with it
-        const char *t = v.note ? v.note : menu_text(UI_MENU_DEFAULT_MARK);
-        float tw = font->CalcTextSizeA(small, FLT_MAX, 0, t).x;
-        dl->AddText(font, small, ImVec2(right - tw, ny), v.note ? IM_COL32(220, 170, 100, 255) : kDim, t);
+    // the label, as the value: smaller down to 75 % when it is too long for the room before the value, then cut with
+    // "..."; the description pane shows a cut one whole
+    const char *ltext = g_own_label ? g_own_label : menu_text(label);
+    bool lcut = shrink_text(dl, p.x + pad, value_left - fs * 0.6f - (p.x + pad), ty, fs,
+                            off ? kGrey : IM_COL32(230, 242, 250, 255), ltext, false);
+    if (lcut) {
+        Desc *shown[] = {hov ? &g_hover : NULL, foc ? &g_focus : NULL};
+        for (Desc *d : shown) {
+            if (!d) continue;
+            size_t n = strlen(d->text);
+            snprintf(d->text + n, sizeof d->text - n, "\n\n%s", ltext);
+        }
     }
-    // the label and its note, clipped before the value
-    ImVec4 clip(p.x, p.y, value_left - fs * 0.6f, p.y + h);
-    dl->AddText(font, fs, ImVec2(p.x + pad, ty), off ? kGrey : IM_COL32(230, 242, 250, 255), menu_text(label), NULL, 0,
-                &clip);
+    if (TEST_HOOKS_ON() && geom_on() && v.column && v.value[0]) {   // XCX_MENU_GEOM
+        const Desc &d = hov ? g_hover : g_focus;
+        geom_label(key, g_shrink_size, g_shrink_width, lcut, value_left - fs * 0.6f - (p.x + pad),
+                   (hov || foc) && strstr(d.text, ltext));
+    }
     const char *note = disabled        ? disabled
                      : off             ? menu_text(UI_MENU_SET_BY_ENV)
                      : m && !m->live ? menu_text(UI_MENU_AFTER_RESTART)
@@ -230,20 +431,38 @@ bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted) {
     const CfgMeta *m = cfg_meta(key);
     bool set = cfg_bool(key) != 0, def = m && strcmp(m->def, "0") != 0;
     bool on = set != inverted;   // what the row shows
-    RowView v = {menu_text(on ? UI_MENU_ON : UI_MENU_OFF), set == def, false, NULL};
+    RowView v = {menu_text(on ? UI_MENU_ON : UI_MENU_OFF), set == def, false, NULL, true};
     if (!row(key, label, desc, v)) return false;   // any step flips it
     apply(key, set ? "0" : "1");
     return true;
 }
 
+bool opt_row_text(const char *id, const char *label, const char *desc, bool on) {
+    g_own_label = label;
+    g_own_desc = desc;
+    RowView v = {menu_text(on ? UI_MENU_ON : UI_MENU_OFF), false, false, NULL, true};
+    int step = row(id, UI_MENU_ON, UI_MENU_ON, v);
+    g_own_label = g_own_desc = NULL;
+    return step != 0;   // any step flips it
+}
+
+void opt_text_raw(const char *text) {
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextDisabled("%s", text);
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+}
+
 bool opt_button(const char *id, UiTextId label, UiTextId desc, const char *value) {
-    RowView v = {value ? value : "", false, false, NULL};
+    RowView v = {value ? value : "", false, false, NULL, false};
     return row(id, label, desc, v) == 2;   // A or a click; left and right do nothing
 }
 
-void opt_group(UiTextId title) {
+void opt_group(UiTextId title) { opt_group_raw(menu_text(title)); }
+
+void opt_group_raw(const char *title) {
     ImGui::Dummy(ImVec2(0, 6 * g_scale));
-    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", menu_text(title));
+    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", title);
 }
 
 void opt_text(UiTextId text, bool warn) {
@@ -263,7 +482,7 @@ bool opt_choice_list(const char *key, UiTextId label, const char *const *values,
     int def = -1;
     for (int i = 0; m && i < n; i++)
         if (!strcmp(values[i], m->def)) def = i;
-    RowView v = {cur >= 0 ? names[cur] : now, cur == def, true, note};
+    RowView v = {cur >= 0 ? names[cur] : now, cur == def, true, note, true};
     int step = row(key, label, desc, v);
     if (!step || n <= 0) return false;
     int nv;
@@ -299,7 +518,7 @@ bool opt_slider(const char *key, UiTextId label, float lo, float hi, UiTextId de
     double v = cfg_double(key), def = m ? strtod(m->def, NULL) : lo;
     char shown[48];
     snprintf(shown, sizeof shown, fmt, v);
-    RowView rv = {shown, fabs(v - def) < step * 0.01, true, NULL};
+    RowView rv = {shown, fabs(v - def) < step * 0.01, true, NULL, true};
     int s = row(key, label, desc, rv);
     if (!s) return false;
     int steps = g_held && (hi - lo) > 40 * step ? 10 : 1;   // held: ten steps at a time over a long range
@@ -320,11 +539,7 @@ bool opt_slider(const char *key, UiTextId label, float lo, float hi, UiTextId de
 // a long name ("Нажатие правого стика", "Стрелка вправо") fits; under 65 % it is clipped instead.
 static void fit_text(ImDrawList *dl, float x0, float x1, float y, float h, ImU32 col, const char *t, bool centred) {
     ImFont *font = ImGui::GetFont();
-    float fs = ImGui::GetFontSize(), room = x1 - x0, tw = font->CalcTextSizeA(fs, FLT_MAX, 0, t).x;
-    if (tw > room) {
-        fs = fmaxf(fs * room / tw, fs * 0.65f);
-        tw = font->CalcTextSizeA(fs, FLT_MAX, 0, t).x;
-    }
+    float room = x1 - x0, tw, fs = fit_size(font, ImGui::GetFontSize(), room, t, 0.65f, &tw);
     float x = centred && tw < room ? x0 + (room - tw) * 0.5f : x0;
     ImVec4 clip(x0, y, x1, y + h);
     dl->AddText(font, fs, ImVec2(x, y + (h - fs) * 0.5f), col, t, NULL, 0, &clip);

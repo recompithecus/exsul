@@ -19,7 +19,8 @@ Every runtime/*.c is compiled. build/<version>/modules.c carries the layout, the
 expected SHA-256 of each ExeFS file (tools/data/expected-<display version>.json) and the default game paths
 (--exefs, --romfs, --profile), which xcx.exe uses unless its own command line names others. tools/romfs_index.py
 writes build/<version>/romfs-index.bin and romfs_config.h from the RomFS directory's index.json (runtime/romfs.c reads
-the index next to xcx.exe).
+the index next to xcx.exe). tools/cfg_rows.py writes cfg_rows_list.h, the list of runtime/cfg_rows/*.inc that
+runtime/cfg.c's settings table is collected from.
 
 Private builds reuse the main build's objects. When --out differs from build/<version>, the main build's generated
 objects are up to date (checked with a dry run of its build.ninja) and every header they include from runtime/ is
@@ -53,7 +54,8 @@ game hashes and version in) and links them with that library. The library holds 
 
 --cpu x86-64-v2 builds for processors without AVX2 (before Intel Haswell and AMD Excavator) instead of x86-64-v3. It
 applies to the generated C and runtime/ alike, so a --runtime-lib must be built with the same --cpu. Without FMA in
-hardware every fused multiply-add of the game becomes a call to the C library's fma, so such a build runs slower.
+hardware a single-precision fused multiply-add takes a dozen instructions (runtime/simd_fp.h FN(hfma)) and a double
+one a call to the C library's fma, so such a build runs slower.
 
 Standard library only.
 """
@@ -69,6 +71,7 @@ import sys
 import time
 from pathlib import Path
 
+import cfg_rows
 import romfs_index
 from build_shaders import stale as stale_shaders
 from check_content import GENERATED_MARKER
@@ -99,10 +102,52 @@ SDL3_DLLS = [UCRT / 'SDL3.dll', UCRT / 'libiconv-2.dll', UCRT / 'libopus-0.dll']
 GEN_FLAGS = ['-O1', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label', '-fvisibility=hidden',
              '-march=x86-64-v3']
 RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', '-march=x86-64-v3']
+# The test hooks (runtime/test_hooks.h): Dear ImGui's item hooks, which ui/menu.cpp implements so a test plan can find
+# a menu item by its label (ImGui calls them only while a plan runs). --no-test-hooks builds without any test hook:
+# XCX_NO_TEST_HOOKS makes TEST_HOOKS_ON() the constant 0, which removes every hook site.
+TEST_HOOK_FLAGS = ['-DIMGUI_ENABLE_TEST_ENGINE']
 CPU_LEVELS = ('x86-64-v3', 'x86-64-v2')
+
+# Profile-guided optimisation (--pgo), adapted from TotK PC Recomp tools/build_game.py set_pgo (MIT). Both modes compile
+# the generated code at -O2, the level the profile's inlining and hot/cold layout work at. A static function's profile
+# name carries its source path by default; the base name alone keeps the names equal between the training build and a
+# build from another tree (a worktree, an install).
+PGO_NAMES = ['-mllvm', '-static-func-full-module-prefix=false']
+PGO_INPUT = None   # the .profdata of --pgo FILE: every compile depends on it, so a new profile rebuilds them
+
+
+def set_pgo(pgo, out):
+    """--pgo gen: instrument the generated code and the runtime; xcx.exe adds its counts to
+    out/pgo/default_<id>.profraw every minute and at exit (runtime/platform win32.c plat_exit), across runs. --pgo FILE:
+    compile with that merged profile (tools/pgo.py merge). Functions the profile never saw run are optimised for size."""
+    global PGO_INPUT
+    GEN_FLAGS[GEN_FLAGS.index('-O1')] = '-O2'
+    if pgo == 'gen':
+        # absolute: the instrumented exe resolves the directory against its own working directory
+        flags = [f'-fprofile-generate={cmd_arg((out / "pgo").resolve().as_posix())}']
+        RT_FLAGS.append('-DXCX_PGO_GEN')
+        LINK_FLAGS.append('-fprofile-generate')   # links clang_rt.profile
+    else:
+        PGO_INPUT = Path(pgo).resolve()
+        if not PGO_INPUT.is_file():
+            sys.exit(f'--pgo {pgo}: no such profile')
+        if PGO_INPUT.suffix == '.xz':   # the shipped form (tools/data/pgo, tools/pgo.py ship): unpacked beside the build
+            import lzma
+            data = lzma.decompress(PGO_INPUT.read_bytes())
+            dst = out / 'pgo-input' / PGO_INPUT.stem
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.is_file() or dst.read_bytes() != data:   # an unchanged profile keeps the objects up to date
+                dst.write_bytes(data)
+            PGO_INPUT = dst
+        # unprofiled: chunks the training never entered; out-of-date and backend-plugin: functions whose code changed
+        # since the training, which then compile without a profile
+        flags = [f'-fprofile-use={cmd_path(PGO_INPUT)}', '-Wno-profile-instr-unprofiled',
+                 '-Wno-profile-instr-out-of-date', '-Wno-backend-plugin']
+    GEN_FLAGS.extend(flags + PGO_NAMES)
+    RT_FLAGS.extend(flags + PGO_NAMES)
 if WIN:
     LINK_FLAGS = ['-fuse-ld=lld', '-Wl,--stack,16777216', '"-Wl,--Map=$builddir/xcx.map"']   # the map feeds tools/prof_report.py
-    LINK_LIBS = ['-lpsapi', '-lbcrypt', '-lvulkan-1', '-luser32', '-lgdi32', '-ldwmapi', '-lwinmm', '-lSDL3', '-lopus', '-l:libvpx.a', '-l:libzstd.a', '-l:libstdc++.a', '-l:libwinpthread.a']   # Vulkan back end; libvpx static (movies); libzstd static (resolution.c)
+    LINK_LIBS = ['-lpsapi', '-lbcrypt', '-lwinhttp', '-lvulkan-1', '-luser32', '-lgdi32', '-ldwmapi', '-lwinmm', '-lSDL3', '-lopus', '-l:libvpx.a', '-l:libzstd.a', '-l:libstdc++.a', '-l:libwinpthread.a']   # Vulkan back end; libvpx static (movies); libzstd static (resolution.c)
     VMA_INCLUDE = UCRT.parent / 'include' / 'vma'   # vk_mem_alloc.h; MSYS2 package vulkan-memory-allocator
 else:
     # -no-pie: the lifted modules' function tables (hundreds of thousands of pointers) need no load-time relocation.
@@ -139,13 +184,13 @@ def vma_include():
 
 
 # --toolchain: an llvm-mingw tree. The libraries, headers and DLLs MSYS2 supplies come from the deps directory instead.
-LLVM_LINK_LIBS = ['-lpsapi', '-lbcrypt', '-luser32', '-lgdi32', '-ldwmapi', '-lwinmm', '-lvulkan-1', '-lSDL3', '-lopus',
+LLVM_LINK_LIBS = ['-lpsapi', '-lbcrypt', '-lwinhttp', '-luser32', '-lgdi32', '-ldwmapi', '-lwinmm', '-lvulkan-1', '-lSDL3', '-lopus',
                   '-l:libvpx.a', '-l:libzstd.a', '-l:libc++.a', '-l:libc++abi.a', '-l:libunwind.a', '-l:libwinpthread.a']
 DEFAULT_DEPS = ROOT / 'toolchain' / 'deps-mingw'
 # Runtime sources compiled per install, not in the library: romfs.c includes romfs_config.h, patches.c and ov_zstd.c
 # the patches.h of the player's game version (its patch page is the page after that version's main; ov_zstd.c's host
-# functions sit on it).
-INSTALL_SIDE = {'romfs.c', 'patches.c', 'ov_zstd.c'}
+# functions sit on it). The menu adapter reads the generated per-install capability header.
+INSTALL_SIDE = {'romfs.c', 'patches.c', 'ov_zstd.c', 'mod_menu_adapter.c'}
 LIB_NAME = 'libxcxrt.a'
 AR = UCRT / 'llvm-ar.exe' if WIN else on_path('llvm-ar')
 WINDRES = UCRT / 'windres.exe'   # runtime/xcx.rc: the manifest of xcx.exe
@@ -317,10 +362,16 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
     """build.ninja text, and the object lists per module. With prebuilt the generated objects already exist in
     out/obj and are link inputs without a compile edge. runtime_lib: a prebuilt library replaces the runtime objects
     except INSTALL_SIDE. make_lib: build only that library, from the runtime objects except INSTALL_SIDE."""
+    lua = None
+    if not runtime_lib:
+        from prepare_lua import prepare
+        lua = prepare(out / 'lua')
     inc = f'-I {cmd_path(RUNTIME)} -I {cmd_path(gen)}'
     vma = f'{cmd_path(DEPS / "include")} -I {cmd_path(DEPS / "include" / "vma")}' if DEPS else cmd_path(vma_include())
     imgui = cmd_path(RUNTIME / 'third_party' / 'imgui')
     rt_inc = f'{inc} -I {cmd_path(out)} -I {vma} -I {imgui}'   # romfs_config.h, vk_mem_alloc.h (+ deps headers), imgui.h
+    if lua:
+        rt_inc += f' -I {cmd_path(lua)}'
     libs = [f'-L {cmd_path(DEPS / "lib")}'] + (LLVM_LINK_LIBS if WIN else LINK_LIBS) if DEPS else LINK_LIBS
     lines = [
         '# Written by tools/build_game.py; do not edit.',
@@ -359,16 +410,21 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         '',
     ]
     objs = {}
+    pgo_dep = f' | {ninja_path(PGO_INPUT)}' if PGO_INPUT else ''
     for mod, files in mods.items():
         objs[mod] = []
         for f in files:
             o = out / 'obj' / mod / (f.stem + '.o')
             if not prebuilt:
-                lines.append(f'build {ninja_path(o)}: cc_gen {ninja_path(f)}')
+                lines.append(f'build {ninja_path(o)}: cc_gen {ninja_path(f)}{pgo_dep}')
                 lines.append('  pool = gen')
             objs[mod].append(o)
     rt = []
     sources = runtime_sources(skip)
+    lua_libs = {'lauxlib.c', 'lbaselib.c', 'lstrlib.c', 'ltablib.c', 'lmathlib.c'}
+    if lua:
+        sources += sorted(p for p in lua.glob('*.c') if p.name not in {'lua.c', 'luac.c', 'linit.c'}
+                          and (not p.name.endswith('lib.c') or p.name in lua_libs))
     if make_lib:
         sources = [p for p in sources if p.name not in INSTALL_SIDE]
     elif runtime_lib:
@@ -381,7 +437,7 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
             lines.append(f'build {ninja_path(o)}: rc {ninja_path(src)} | {ninja_path(RUNTIME / "xcx.manifest")} '
                          f'{ninja_path(RUNTIME / "xcx.ico")}')
         else:
-            lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}')
+            lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}{pgo_dep}')
         rt.append(o)
     objs['runtime'] = rt
     every = [o for v in objs.values() for o in v]
@@ -731,14 +787,26 @@ def main():
                                                     f'({", ".join(sorted(INSTALL_SIDE))} and modules.c still compile)')
     ap.add_argument('--expected', type=Path,
                     help='expected hashes (default tools/data/expected-<display version>.json)')
+    ap.add_argument('--pgo', metavar='gen|FILE',
+                    help='profile-guided optimisation, generated code at -O2: gen builds an instrumented xcx.exe '
+                         '(needs --toolchain on Windows: MSYS2 clang ships no profile runtime); FILE builds with that '
+                         '.profdata (tools/pgo.py merge)')
+    ap.add_argument('--no-test-hooks', action='store_true',
+                    help='build without the test hooks (runtime/test_hooks.h): every hook site compiled out')
     ap.add_argument('--cpu', choices=CPU_LEVELS, default=CPU_LEVELS[0],
                     help=f'x86-64 level to compile for (default {CPU_LEVELS[0]}; x86-64-v2 for CPUs without AVX2)')
     args = ap.parse_args()
     for flags in (GEN_FLAGS, RT_FLAGS):
         flags[flags.index('-march=x86-64-v3')] = f'-march={args.cpu}'
+    RT_FLAGS.extend(['-DXCX_NO_TEST_HOOKS'] if args.no_test_hooks else TEST_HOOK_FLAGS)
 
     gen = (args.gen or ROOT / 'generated' / args.version).resolve()
     out = (args.out or ROOT / 'build' / args.version).resolve()
+    if args.pgo:
+        if args.pgo == 'gen' and WIN and not args.toolchain:
+            sys.exit('--pgo gen: MSYS2 UCRT64 clang ships no profile runtime (clang_rt.profile); pass --toolchain with '
+                     'an llvm-mingw directory')
+        set_pgo(args.pgo, out)
     extracted = ROOT / 'build' / 'extracted' / args.version
     paths = {'exefs': (args.exefs or extracted / 'exefs').resolve(),
              'romfs': (args.romfs or extracted / 'romfs').resolve(),
@@ -811,6 +879,7 @@ def main():
     stale = stale_shaders(RUNTIME)
     if stale:
         sys.exit(f'{stale[0]}: its SPIR-V header no longer matches; run python tools/build_shaders.py')
+    cfg_rows.write_list(out, RUNTIME)   # runtime/cfg.c's settings rows (tools/cfg_rows.py)
     skip = {s for s in args.skip_runtime.split(',') if s}
     main_out = (ROOT / 'build' / args.version).resolve()
     pairs = None

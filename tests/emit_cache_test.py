@@ -1,0 +1,161 @@
+"""gen.py --emit-cache on a synthetic module: the cached output is byte-identical to a full lift, and only the chunks
+whose inputs changed are emitted again. No game files: the module is a small uncompressed NSO built here.
+
+    python tests/emit_cache_test.py -v
+
+Needs numpy and lz4 (tools/requirements.txt).
+"""
+import json
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+GEN = ROOT / 'recomp' / 'gen.py'
+
+FUNCS = 6                  # f1..f6, one chunk each (--chunk-fns 1)
+FUNC_AT = 0x100            # f<k> starts at FUNC_AT + 0x40 * (k - 1): movz w0, #k; add w0, w0, #1; ...; ret
+ADD1 = 0x11000400          # add w0, w0, #1
+# Words the lifter rejects, in f6 before its ret: their messages make the manifest's unsupported census, whose order
+# (Counter.most_common, ties in the order met) a cached run must keep.
+UNSUPPORTED = [0xFFFFFFFF, 0x00000001, 0xE7FFFFFF, 0x0C000000, 0xD4A00001, 0x7F000000, 0xFE000000, 0x1E000000]
+
+
+def func(k):
+    return FUNC_AT + 0x40 * (k - 1)
+
+
+def bl(at, target):
+    return 0x94000000 | (((target - at) >> 2) & 0x3FFFFFF)
+
+
+def nso():
+    """An NSO with .text at 0 (a caller that bl's each function, then the functions), MOD0 in .rodata and an empty
+    dynamic section in .data. Discovery finds the functions as bl targets."""
+    text = bytearray(0x1000)
+    words = {0: 0x14000002, 4: 0x1000}   # b over the MOD0 offset; the MOD0 offset
+    for k in range(1, FUNCS + 1):
+        at = 8 + 4 * (k - 1)
+        words[at] = bl(at, func(k))
+        words[func(k)] = 0x52800000 | (k << 5)                         # movz w0, #k
+        words[func(k) + 4] = ADD1
+        # f3 loops back to its start (b.ne f3), a back-edge a spin line can name; f6 holds the unsupported words
+        body = UNSUPPORTED if k == FUNCS else [0x54000001 | ((-2 & 0x7FFFF) << 5)] if k == 3 else []
+        for i, w in enumerate(body):
+            words[func(k) + 8 + 4 * i] = w
+        words[func(k) + 8 + 4 * len(body)] = 0xD65F03C0                # ret
+    words[8 + 4 * FUNCS] = 0xD65F03C0
+    for a, w in words.items():
+        struct.pack_into('<I', text, a, w)
+    rodata = bytearray(0x1000)
+    end = 0x3000                                                       # image size: eh_frame_hdr out of range = none
+    struct.pack_into('<4s6i', rodata, 0, b'MOD0', 0x2000 - 0x1000, end - 0x1000, end - 0x1000, end - 0x1000,
+                     end - 0x1000, end - 0x1000)
+    data = bytearray(0x1000)                                           # DT_NULL
+    hdr = bytearray(0x100)
+    hdr[0:4] = b'NSO0'
+    for i, (seg, mem) in enumerate(((text, 0), (rodata, 0x1000), (data, 0x2000))):
+        struct.pack_into('<III', hdr, 0x10 + 0x10 * i, 0x100 + 0x1000 * i, mem, len(seg))
+        struct.pack_into('<I', hdr, 0x60 + 4 * i, len(seg))
+    return bytes(hdr + text + rodata + data)
+
+
+def patch_file(path, a_word=0x11000800, with_a=True, extra=()):
+    """Set a patches f2, set b f4. Dropping set a renumbers set b."""
+    lines = []
+    if with_a:
+        lines += ['set a XCX_TEST_A 0', f'site a main {func(2) + 4:x} {ADD1:08x} {a_word:08x}']
+    lines += ['set b XCX_TEST_B 0', f'site b main {func(4) + 4:x} {ADD1:08x} 11000c00', *extra]
+    path.write_text('\n'.join(lines) + '\n')
+    return path
+
+
+def lift(exefs, out, patches, *extra):
+    r = subprocess.run([sys.executable, str(GEN), '--exefs', str(exefs), '--out', str(out), '--modules', 'main',
+                        '--chunk-fns', '1', '--jobs', '2', '--patches', str(patches), *extra],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise AssertionError(f'gen.py failed ({r.returncode}):\n{r.stderr}')
+    m = re.search(r'emit cache: (\d+)/(\d+) chunks unchanged, emitting (\d+)', r.stderr)
+    return int(m.group(3)) if m else None
+
+
+def manifest(b):
+    """manifest.json without what depends on the run or on what the folder held before (timings, how many files were
+    rewritten or removed), as text: key order counts."""
+    m = json.loads(b)
+    m.pop('timings')
+    m['stats'].pop('chunks_written')
+    m['stats'].pop('stale_chunks_removed')
+    for c in m['chunk_info']:
+        c.pop('seconds')
+    return json.dumps(m, indent=1)
+
+
+def tree(d):
+    out = {}
+    for p in sorted(Path(d).rglob('*')):
+        if p.is_file() and p.name != '.emit-cache.json':
+            b = p.read_bytes()
+            out[p.relative_to(d).as_posix()] = manifest(b) if p.name == 'manifest.json' else b
+    return out
+
+
+class EmitCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='emit-cache-'))
+        self.exefs = self.tmp / 'exefs'
+        self.exefs.mkdir()
+        (self.exefs / 'main').write_bytes(nso())
+        self.cached = self.tmp / 'cached'
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def check(self, name, patches, emitted, *extra):
+        """A cached run into the same folder emits `emitted` chunks and matches a full lift into a new folder."""
+        self.assertEqual(lift(self.exefs, self.cached, patches, '--emit-cache', *extra), emitted, name)
+        ref = self.tmp / f'ref-{name}'
+        self.assertIsNone(lift(self.exefs, ref, patches, *extra))
+        want, got = tree(ref), tree(self.cached)
+        self.assertEqual(sorted(want), sorted(got), name)
+        for f in want:
+            self.assertEqual(want[f], got[f], f'{name}: {f}')
+
+    def test_cache(self):
+        base = patch_file(self.tmp / 'base.txt')
+        self.check('cold', base, FUNCS)
+        self.assertEqual(len(list((self.cached / 'main').glob('main_*.c'))) - 1, FUNCS)   # plus main_table.c
+        census = json.loads((self.cached / 'main' / 'manifest.json').read_text())['unsupported_census']
+        self.assertGreaterEqual(len(census), 3, census)   # ties to keep in order
+        self.check('unchanged', base, 0)
+        self.check('site edited', patch_file(self.tmp / 'edit.txt', a_word=0x11001000), 1)
+        self.check('set removed, the next renumbered', patch_file(self.tmp / 'drop.txt', with_a=False), 2)
+        self.check('back', base, 2)
+        self.check('spin wait added', patch_file(self.tmp / 'spin.txt', extra=[f'spin main {func(3):x} {func(3) + 8:x}']),
+                   1)
+        self.check('back from spin', base, 1)
+        # a replacement that calls a new function start changes discovery: every chunk, and one more
+        self.check('bl to a new start', patch_file(self.tmp / 'call.txt', a_word=bl(func(2) + 4, func(6) + 8)),
+                   FUNCS + 1)
+        self.check('back from call', base, FUNCS)
+        self.check('emitter option', base, FUNCS, '--reg-locals', '0')
+
+    def test_changed_file(self):
+        """A chunk file that differs from what the cache recorded (edited, replaced) is emitted again."""
+        base = patch_file(self.tmp / 'base.txt')
+        self.check('cold', base, FUNCS)
+        chunk = sorted((self.cached / 'main').glob('main_0*.c'))[0]
+        chunk.write_text(chunk.read_text() + '// edited\n')
+        self.check('one file edited', base, 1)
+        chunk.unlink()
+        self.check('one file deleted', base, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

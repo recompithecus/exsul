@@ -187,8 +187,21 @@ static int alloc_physical(VkCtx *c, PoolRec *r) {
     VkMemoryRequirements req = {.size = (rb.size + align - 1) & ~(align - 1), .alignment = align, .memoryTypeBits = bits};
     VmaAllocationCreateInfo aci = {.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
                                    .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
-    if ((res = vmaAllocateMemory(c->vma, &req, &aci, &r->alloc, NULL)) != VK_SUCCESS ||
-        (res = vmaBindBufferMemory(c->vma, r->alloc, r->buf)) != VK_SUCCESS) {
+    res = vmaAllocateMemory(c->vma, &req, &aci, &r->alloc, NULL);
+    if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        // VRAM spent (a 2 GB card, issue #211): the pool goes to any memory type the buffer takes, host memory on a
+        // discrete card, rather than failing MemoryPoolInitialize for the game. An image placed in the pool whose
+        // memory type it cannot use gets its own memory instead (vk_texture.c bind_pool_memory, create_tex).
+        aci.requiredFlags = 0;
+        req.memoryTypeBits = rb.memoryTypeBits;
+        r->alloc = NULL;
+        res = vmaAllocateMemory(c->vma, &req, &aci, &r->alloc, NULL);
+        static volatile int32_t logged;
+        if (plat_inc32(&logged) <= 8)
+            rt_log("vk: physical pool of %.1f MiB: no device-local memory left, %s", r->size / 1048576.0,
+                   res == VK_SUCCESS ? "placed in other memory" : "no other memory either");
+    }
+    if (res != VK_SUCCESS || (res = vmaBindBufferMemory(c->vma, r->alloc, r->buf)) != VK_SUCCESS) {
         rt_log("vk: physical pool of %#llx bytes: device-local allocation failed (%d)", (unsigned long long)r->size, (int)res);
         if (r->alloc) vmaFreeMemory(c->vma, r->alloc);
         vkDestroyBuffer(c->device, r->buf, NULL);
@@ -494,6 +507,8 @@ static void flag_names(uint32_t f, char *buf, size_t n) {
 static void dirty_frame(uint64_t frame);
 
 static void mirror_log(uint64_t frame);
+static void cow_log(uint64_t frame);
+static int cow_on;
 static void shadow_log(uint64_t frame);
 static int dead_pending(void);
 
@@ -505,6 +520,7 @@ void vk_mem_census(uint64_t frame) {
     if ((rt_trace & RT_TRACE_PERF) && !vk_mirror_on) dirty_frame(frame);
     if ((rt_trace & RT_TRACE_PERF) ? frame % 60 == 0 : frame == 600 || frame == 1800)
         mirror_log(frame), shadow_log(frame);   // mirror_log also logs the write-watch line
+    if (cow_on && frame % 600 == 0) cow_log(frame);
     if (frame == 1200) {   // loading is over: the first window starts here
         for (int c = 0; c < VK_MCLS_N; c++)
             for (int u = 0; u < VK_MUSE_N; u++) plat_xchg64(&traffic[c][u], 0);
@@ -563,8 +579,10 @@ int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact) {
         for (uint32_t h = 0; h < p2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
             if (p2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
                 *used += b.heapUsage[h], *budget += b.heapBudget[h];
-        if (c->vram_held && *budget > c->vram_held && *used >= c->vram_held)   // XCX_VRAM_LIMIT
-            *used -= c->vram_held, *budget -= c->vram_held;
+        if (c->vram_limit) {   // XCX_VRAM_LIMIT: the limited heap alone, with the small card's budget
+            *used = b.heapUsage[c->vram_limit_heap];
+            *budget = c->vram_limit - c->vram_limit / 16;
+        }
         *exact = 1;
         return *budget != 0;
     }
@@ -573,6 +591,7 @@ int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact) {
     for (uint32_t h = 0; h < mp->memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
         if (mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
             *used += vb[h].statistics.blockBytes, *budget += mp->memoryHeaps[h].size;
+    if (c->vram_limit) *used = vb[c->vram_limit_heap].statistics.blockBytes, *budget = c->vram_limit - c->vram_limit / 16;
     return *budget != 0;
 }
 
@@ -652,6 +671,14 @@ void vk_guest_written(uint64_t addr, uint64_t size) {
     plat_mutex_lock(&gen_lock);
     stamp_range(lo, hi, ++gen_now);
     plat_mutex_unlock(&gen_lock);
+}
+
+// A new generation: every page stamped before the call has an older one, every page a later query stamps a newer one.
+uint32_t vk_mem_gen_mark(void) {
+    plat_mutex_lock(&gen_lock);
+    uint32_t g = ++gen_now;
+    plat_mutex_unlock(&gen_lock);
+    return g;
 }
 
 int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
@@ -1220,6 +1247,8 @@ enum { MR_BUDGET, MR_UNTRACKED, MR_OVERLAP, MR_ALLOC, MR_N };
 
 int vk_mirror_on;
 static int mirror_verify;
+static int mirror_snap = 1;            // XCX_MIRROR_SNAPSHOT: the prologue copies come from a CPU copy made at the submit
+static int mirror_snap_check;          // XCX_MIRROR_SNAPSHOT=check: at the fence, compare the copy with guest memory
 static int mirror_gap = 2;             // pre-snap: hot pools at most this many 2 MiB regions apart share one query
 static PoolRec **mlist;                // pool_lock: mirrored pools by import_lo
 static int nm, mcap;
@@ -1235,6 +1264,7 @@ static PlatMutex flush_lock = PLAT_MUTEX_INIT;
 typedef struct {
     uint64_t subs, syncs, upload_bytes, upload_copies, first_n, first_bytes, wb_bytes, wb_copies, wb_ranges;
     uint64_t presnap_queries, sync_queries, presnap_t, sync_t, prologues, presnap_bytes;
+    uint64_t snap_bytes, live_bytes, snap_t;   // prologue copies through a submit-time snapshot / live; memcpy time
 } MirrorAcc;
 static MirrorAcc mrep;                 // replay: this submission
 static MirrorAcc macc;                 // mirror_stat_lock: since the last summary
@@ -1256,6 +1286,9 @@ static void mirror_mode(int discrete) {
     }
     vk_mirror_on = mode > 0;
     mirror_verify = mode == 2;
+    const char *sn = cfg_get("XCX_MIRROR_SNAPSHOT");
+    mirror_snap = !sn || !*sn || strcmp(sn, "0");
+    mirror_snap_check = sn && !strcmp(sn, "check");
     const char *g = cfg_get("XCX_MIRROR_GAP");
     mirror_gap = g && *g ? atoi(g) : 2;
     if (mirror_gap < 0) mirror_gap = 0;
@@ -1272,8 +1305,19 @@ static void mirror_mode(int discrete) {
 #endif
     if (shadow_on) rt_log("mem: shadow storage: CPU-visible pools are host-visible copies of guest memory, not imports%s",
                           sh && *sh ? " (XCX_SHADOW)" : "");
-    rt_log("mem: mode %s (%s): %s", mode == 2 ? "verify" : mode ? "mirror" : "import", why,
-           mode ? "pools used as buffers get a device-local mirror" : "every CPU-visible pool is imported host memory");
+    if (vk_mirror_on && vk_replay_async() && cfg_bool("XCX_MIRROR_COW")) {
+        const char *bk = cfg_get("XCX_MIRROR_COW_BLOCK"), *mb = cfg_get("XCX_MIRROR_COW_MIB");
+        int kib = bk && *bk ? atoi(bk) : 64, shift = 12;
+        while (shift < 21 && (1 << (shift - 10)) < kib) shift++;
+        uint64_t mib = mb && *mb ? strtoull(mb, NULL, 0) : 256;
+        mem_cow_init(shift, mib << 20);
+        cow_on = mem_cow_on();
+        rt_log("mem: copy-on-write snapshot %s: %d KiB blocks, %llu MiB for saved copies", cow_on ? "on" : "off (no arena)",
+               1 << (shift - 10), (unsigned long long)mib);
+    }
+    rt_log("mem: mode %s (%s): %s%s", mode == 2 ? "verify" : mode ? "mirror" : "import", why,
+           mode ? "pools used as buffers get a device-local mirror" : "every CPU-visible pool is imported host memory",
+           mode && !mirror_snap ? "; XCX_MIRROR_SNAPSHOT=0: mirror syncs read guest memory when the GPU runs them" : "");
 }
 
 static void range_add(MRange **a, int *n, int *cap, PoolRec *r, uint64_t off, uint64_t size) {
@@ -1455,6 +1499,286 @@ static void mirror_retire(void *arg) {
     destroy_rec(vk_ctx(), arg);
 }
 
+// ---- copy-on-write snapshot (XCX_REPLAY_ASYNC)
+// The replay records a submission up to a frame after the game submitted it, and the game rewrites vertex and storage
+// data for the next frame meanwhile (from about 14 ms after the submit), so a sync that copies those pages late puts
+// next-frame bytes into this frame's mirror: vertices explode for a frame at the start of camera pans in busy places.
+// At each submit vk_mem_cow_submit makes the whole blocks of the recently synced mirrored pools in recently written
+// regions read-only (memory.c mem_cow_protect); a write before the replay recorded that submission saves the block
+// first. mirror_sync then reads the pages it copies through mem_cow_read into staging buffers, as of its submission,
+// and the prologue copies them after the live copies (first uses, flushed ranges: those stay live and late, as the
+// bytes write-watch never reports arrive there). A page that came from a saved copy is stamped again, so the next
+// submission's sync copies its newer bytes. XCX_MIRROR_COW=1 (Advanced tab, a sub-row of the replay thread toggle,
+// off by default like the replay thread) turns it on; XCX_MIRROR_COW_BLOCK (KiB, 4..2048, default 64) and
+// XCX_MIRROR_COW_MIB (the saved-copy arena, default 256) size it.
+// Still read live and late: regions not written within COW_WRITTEN submissions, the partial blocks at a pool's ends
+// (pools under two blocks have none whole), frozen regions and regions inside their thaw hold, pools no sync of the
+// last COW_RECENT submissions touched, and, as fallbacks cow_log warns about, a block met with the arena full or a
+// region staged without staging memory.
+#define COW_RECENT 4     // a pool synced by one of the last this many replayed submissions is protected
+#define COW_WRITTEN 8    // in its regions stamped within this many submissions
+#define STG_CHUNK (8ull << 20)
+typedef struct CowStg { struct CowStg *next; VkBuffer buf; VmaAllocation alloc; uint8_t *map; uint64_t used; } CowStg;
+typedef struct { PoolRec *r; CowStg *st; uint64_t src, off, size; } CowRange;
+static uint32_t cow_cur;                 // replay: the copy-on-write number of the submission being recorded, 0 none
+static CowStg *stg_free, *stg_cur, *stg_used;   // stg_lock; replay: the current chunk; chunks used this submission
+static int stg_nfree, stg_minfree;               // stg_lock: chunks in stg_free, its fewest since the last stg_trim
+static PlatMutex stg_lock = PLAT_MUTEX_INIT;
+static CowRange *cow_sp;                    // replay: staged copies for the next prologue
+static int ncow_sp, ccow_sp;
+static MRange *cowq, *cows;              // replay: mirror_sync's pages to read; those read from saved copies
+static int ncowq, ccowq, ncows, ccows;
+// The GPU write-backs (vk_mem_mirror_end) of recorded submissions. A copy staged on the CPU holds guest bytes from one
+// moment (a saved copy's, else the read's), while the mirror already holds the GPU's own result. Without the snapshot
+// the mirror copies ran on the GPU, in queue order after earlier write-backs; a staged copy keeps no such order. So
+// cow_stage leaves out each write-back whose fence had not signalled when the staged bytes were taken, and stamps
+// those pages for the next sync. An entry goes once it signalled before the oldest saved copy held was taken.
+typedef struct { MRange *r; int n; volatile uint64_t done; } WbEnt;   // done: plat_now_ns once the fence signalled
+static WbEnt **wbe;                         // replay: oldest first
+static int nwbe, cwbe;
+static void wb_signal(void *arg) {   // completion thread
+    __atomic_store_n(&((WbEnt *)arg)->done, plat_now_ns() | 1, __ATOMIC_RELEASE);
+}
+static void wb_prune(void) {   // replay
+    uint64_t old = mem_cow_oldest();
+    int k = 0;
+    for (int i = 0; i < nwbe; i++) {
+        uint64_t d = __atomic_load_n(&wbe[i]->done, __ATOMIC_ACQUIRE);
+        if (d && d < old) free(wbe[i]->r), free(wbe[i]);
+        else wbe[k++] = wbe[i];
+    }
+    nwbe = k;
+}
+static volatile int64_t cow_wb_skips, cow_stage_ns;   // write-back cuts; replay time in cow_stage
+static volatile int64_t cow_pool_wait, cow_sub_n, cow_sub_ns, cow_rd[3], cow_rd_bytes, cow_nostg, stg_chunks;
+
+static CowStg *stg_get(void) {
+    plat_mutex_lock(&stg_lock);
+    CowStg *s = stg_free;
+    if (s) stg_free = s->next, stg_nfree--;
+    if (stg_nfree < stg_minfree) stg_minfree = stg_nfree;
+    plat_mutex_unlock(&stg_lock);
+    if (s) return s->used = 0, s->next = NULL, s;
+    s = calloc(1, sizeof *s);
+    if (!s) rt_fatal("vk: out of memory (mirror staging)");
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = STG_CHUNK,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                           VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &s->buf, &s->alloc, &info) != VK_SUCCESS) { free(s); return NULL; }
+    s->map = info.pMappedData;
+    plat_inc64(&stg_chunks);
+    return s;
+}
+
+static void stg_put(void *arg) {   // completion thread: a submission's chunks, linked
+    CowStg *s = arg;
+    plat_mutex_lock(&stg_lock);
+    while (s) {
+        CowStg *n = s->next;
+        s->next = stg_free, stg_free = s, stg_nfree++;
+        s = n;
+    }
+    plat_mutex_unlock(&stg_lock);
+}
+
+// cow_log, every 600 frames: frees the chunks the free list held all along since the last call (a load's peak), but
+// for two. Free chunks are no submission's: they came back once its fence signalled.
+static void stg_trim(void) {
+    plat_mutex_lock(&stg_lock);
+    int n = stg_minfree - 2;
+    CowStg *drop = NULL;
+    for (; n > 0 && stg_free; n--) {
+        CowStg *s = stg_free;
+        stg_free = s->next, stg_nfree--;
+        s->next = drop, drop = s;
+    }
+    stg_minfree = stg_nfree;
+    plat_mutex_unlock(&stg_lock);
+    while (drop) {
+        CowStg *s = drop;
+        drop = s->next;
+        vmaDestroyBuffer(vk_ctx()->vma, s->buf, s->alloc);
+        free(s);
+        plat_add64(&stg_chunks, -1);
+    }
+}
+
+// Replay: n bytes (n <= the block size) of staging space, NULL when none can be had.
+static uint8_t *stg_take(uint64_t n, CowStg **st, uint64_t *off) {
+    if (!stg_cur || stg_cur->used + n > STG_CHUNK) {
+        if (stg_cur) stg_cur->next = stg_used, stg_used = stg_cur;
+        stg_cur = stg_get();
+        if (!stg_cur) return NULL;
+    }
+    *st = stg_cur, *off = stg_cur->used;
+    stg_cur->used += (n + 15) & ~15ull;
+    return stg_cur->map + *off;
+}
+
+uint32_t vk_mem_cow_submit(void) {
+    if (!cow_on) return 0;
+    uint64_t t0 = qpc();
+    plat_mutex_lock_shared(&pool_lock);
+    plat_add64(&cow_pool_wait, (int64_t)(qpc() - t0));
+    uint32_t s = mem_cow_begin();
+    uint32_t ms = __atomic_load_n(&msub, __ATOMIC_RELAXED), ep = __atomic_load_n(&ww_ep, __ATOMIC_RELAXED);
+    for (int i = 0; i < nm; i++) {
+        const PoolRec *r = mlist[i];
+        if (ms - __atomic_load_n(&r->acc_sub, __ATOMIC_RELAXED) >= COW_RECENT) continue;
+        uint64_t lo = r->import_lo, hi = r->import_hi;
+        for (uint64_t k = lo >> SNAP_SHIFT; k <= (hi - 1) >> SNAP_SHIFT; k++) {
+            if (ep - __atomic_load_n(&reg_last[k], __ATOMIC_RELAXED) >= COW_WRITTEN) continue;
+            uint64_t a = k << SNAP_SHIFT, b = a + (1ull << SNAP_SHIFT);
+            mem_cow_protect(a > lo ? a : lo, b < hi ? b : hi);
+        }
+    }
+    mem_cow_end();
+    plat_mutex_unlock_shared(&pool_lock);
+    plat_inc64(&cow_sub_n);
+    plat_add64(&cow_sub_ns, (int64_t)(qpc() - t0));
+    return s;
+}
+
+void vk_mem_cow_use(uint32_t s) {
+    cow_cur = cow_on ? s : 0;
+    if (cow_cur && nwbe) wb_prune();
+}
+
+void vk_mem_cow_done(uint32_t s) {
+    if (!cow_on || !s) return;
+    cow_cur = 0;
+    mem_cow_done(s);
+}
+
+// Replay, after mirror_sync collected r's pages into cowq: reads them as of submission cow_cur into staging.
+static void cow_stage_body(void);
+static void cow_stage(void) {
+    uint64_t t0 = qpc();
+    cow_stage_body();
+    plat_add64(&cow_stage_ns, (int64_t)(qpc() - t0));
+}
+
+static void cow_stage_body(void) {
+    uint64_t bsz = 1ull << mem_cow_blk_shift();
+    ncows = 0;
+    for (int i = 0; i < ncowq; i++) {
+        PoolRec *r = cowq[i].r;
+        for (uint64_t a = r->import_lo + cowq[i].off, e = a + cowq[i].size; a < e;) {
+            uint64_t b = (a & ~(bsz - 1)) + bsz;
+            if (b > e) b = e;
+            CowStg *st;
+            uint64_t so;
+            uint8_t *dst = stg_take(b - a, &st, &so);
+            if (!dst) {   // no staging: live and late, as without the snapshot
+                plat_inc64(&cow_nostg);
+                range_add(&pend, &npend, &cpend, r, a - r->import_lo, b - a);
+            } else {
+                uint64_t when;
+                int k = mem_cow_read(a, b - a, cow_cur, dst, &when);
+                plat_inc64(&cow_rd[k]);
+                plat_add64(&cow_rd_bytes, (int64_t)(b - a));
+                // [a, b) minus the recent write-backs into r: the pieces left go to the mirror
+                uint64_t o0 = a - r->import_lo, o1 = b - r->import_lo, x = o0;
+                int cut = 0;
+                while (x < o1) {
+                    uint64_t y = o1, skip = 0;   // the next write-back start in [x, o1), and how far it reaches
+                    for (int h = 0; h < nwbe; h++) {
+                        uint64_t d = __atomic_load_n(&wbe[h]->done, __ATOMIC_ACQUIRE);
+                        if (d && d < when) continue;   // in guest memory before these bytes were taken
+                        for (int j = 0; j < wbe[h]->n; j++) {
+                            const MRange *w = &wbe[h]->r[j];
+                            if (w->r != r || w->off + w->size <= x || w->off >= o1) continue;
+                            uint64_t ws = w->off > x ? w->off : x, we = w->off + w->size < o1 ? w->off + w->size : o1;
+                            if (ws < y || (ws == y && we > skip)) y = ws, skip = we;
+                        }
+                    }
+                    if (y > x) {
+                        if (ncow_sp == ccow_sp) grow((void **)&cow_sp, &ccow_sp, sizeof *cow_sp);
+                        cow_sp[ncow_sp++] = (CowRange){r, st, so + (x - o0), x, y - x};
+                    }
+                    if (y >= o1) break;
+                    cut = 1;
+                    x = skip > y ? skip : y + 1;
+                }
+                if (cut) plat_inc64(&cow_wb_skips);
+                if (k == 2 || cut) range_add(&cows, &ncows, &ccows, r, a, b - a);   // absolute addresses
+            }
+            a = b;
+        }
+    }
+    ncowq = 0;
+    if (!ncows) return;
+    // The live bytes of those pages are newer than the mirror now holds: the next sync copies them again.
+    plat_mutex_lock(&gen_lock);
+    uint32_t g = ++gen_now;
+    for (int i = 0; i < ncows; i++) {
+        uint64_t lo = cows[i].off & ~0xfffull, hi = (cows[i].off + cows[i].size + 0xfff) & ~0xfffull;
+        stamp_range(lo, hi, g);
+    }
+    plat_mutex_unlock(&gen_lock);
+}
+
+// Replay, in the prologue after the live copies: the staged ones, one vkCmdCopyBuffer per run of chunk and pool.
+static void cow_record(VkCommandBuffer cb) {
+    for (int i = 0; i < ncow_sp;) {
+        PoolRec *r = cow_sp[i].r;
+        CowStg *st = cow_sp[i].st;
+        int k = 0;
+        for (; i < ncow_sp && cow_sp[i].r == r && cow_sp[i].st == st; i++) {
+            if (cow_sp[i].off + cow_sp[i].size > r->import_hi - r->import_lo) continue;
+            if (k == cregions) grow((void **)&mregions, &cregions, sizeof *mregions);
+            mregions[k++] = (VkBufferCopy){cow_sp[i].src, cow_sp[i].off, cow_sp[i].size};
+            mrep.upload_bytes += cow_sp[i].size;
+        }
+        if (!k) continue;
+        vkCmdCopyBuffer(cb, st->buf, r->mbuf, (uint32_t)k, mregions);
+        mrep.upload_copies += (uint64_t)k;
+    }
+    ncow_sp = 0;
+}
+
+// Replay, at the end of a submission: its staging chunks go back once its fence signalled.
+static void cow_retire(uint64_t fence) {
+    if (stg_cur && stg_cur->used) stg_cur->next = stg_used, stg_used = stg_cur, stg_cur = NULL;
+    if (stg_used) vk_completion_add(fence, stg_put, stg_used), stg_used = NULL;
+}
+
+static void cow_log(uint64_t frame) {
+    static uint64_t last;
+    double f = frame > last ? (double)(frame - last) : 1.0;
+    last = frame;
+    uint64_t st[15];
+    mem_cow_stats(st);
+    stg_trim();
+    int64_t sn = plat_xchg64(&cow_sub_n, 0), sns = plat_xchg64(&cow_sub_ns, 0);
+    int64_t r0 = plat_xchg64(&cow_rd[0], 0), r1 = plat_xchg64(&cow_rd[1], 0), r2 = plat_xchg64(&cow_rd[2], 0);
+    int64_t nostg = plat_xchg64(&cow_nostg, 0);
+    rt_log("mem: copy-on-write frame %llu, per frame: submits %.1f taking %.3f ms; blocks protected %.1f, faults %.1f "
+           "taking %.3f ms, saved %.1f, arena full %.2f, released %.1f, left in a thaw hold %.1f; sync reads %.1f MiB: "
+           "saved %.1f, protected %.1f, live %.1f, no staging %.2f, write-back cuts %.2f (%d write-backs kept); now %llu "
+           "blocks protected, %llu copies held, %lld staging chunks; protect pass: pool lock %.3f ms, cow lock %.3f ms, "
+           "state %.3f ms in %.1f calls, protect %.3f ms in %.1f calls, longest pass %.1f ms; replay staging %.3f ms",
+           (unsigned long long)frame, sn / f, sns / 1e6 / f, st[0] / f, st[1] / f, st[7] / 1e6 / f, st[2] / f,
+           st[3] / f, st[4] / f, st[14] / f, plat_xchg64(&cow_rd_bytes, 0) / f / 1048576.0, r2 / f, r1 / f, r0 / f,
+           nostg / f, plat_xchg64(&cow_wb_skips, 0) / f, nwbe, (unsigned long long)st[5], (unsigned long long)st[6],
+           (long long)__atomic_load_n(&stg_chunks, __ATOMIC_RELAXED), plat_xchg64(&cow_pool_wait, 0) / 1e6 / f,
+           st[8] / 1e6 / f, st[9] / 1e6 / f, st[12] / f, st[10] / 1e6 / f, st[11] / f, st[13] / 1e6,
+           plat_xchg64(&cow_stage_ns, 0) / 1e6 / f);
+    // The two fallbacks read pages live and late, as without the snapshot, so explosions can come back: say so loudly.
+    static uint64_t full_all, nostg_all;
+    full_all += st[3], nostg_all += (uint64_t)nostg;
+    if (st[3] || nostg)
+        rt_log("mem: WARNING: the copy-on-write snapshot fell back to late reads in the last %llu frames: %llu blocks "
+               "not saved (the %llu MiB arena was full; raise XCX_MIRROR_COW_MIB), %lld regions without staging memory; "
+               "since the start %llu and %llu",
+               (unsigned long long)f, (unsigned long long)st[3],
+               (unsigned long long)(mem_cow_arena_bytes() >> 20), (long long)nostg, (unsigned long long)full_all,
+               (unsigned long long)nostg_all);
+}
+
 // Replay thread, the first access of this submission: queues the copies of the pages written since the last sync.
 static void mirror_sync(PoolRec *r) {
     uint64_t t0 = qpc();
@@ -1479,12 +1803,15 @@ static void mirror_sync(PoolRec *r) {
         const uint32_t *ch = gen_chunk[a >> GEN_CHUNK_SHIFT];   // a 2 MiB region lies in one chunk
         if (!ch) continue;
         for (uint64_t x = a; x < b; x += 1ull << GEN_PAGE_SHIFT)
-            if (ch[(x >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)] > since)
-                range_add(&pend, &npend, &cpend, r, x - lo, 1ull << GEN_PAGE_SHIFT);
+            if (ch[(x >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)] > since) {
+                if (cow_cur) range_add(&cowq, &ncowq, &ccowq, r, x - lo, 1ull << GEN_PAGE_SHIFT);
+                else range_add(&pend, &npend, &cpend, r, x - lo, 1ull << GEN_PAGE_SHIFT);
+            }
     }
     r->mgen = gen_now;
     if (excl) plat_mutex_unlock(&gen_lock);
     else plat_mutex_unlock_shared(&gen_lock);
+    if (ncowq) cow_stage();
     if (__atomic_load_n(&r->fl_hi, __ATOMIC_ACQUIRE)) {
         plat_mutex_lock(&flush_lock);
         uint64_t a = r->fl_lo, b = r->fl_hi;
@@ -1600,13 +1927,200 @@ void vk_mem_mirror_begin(void) {
     mrep.presnap_t += qpc() - t0;
 }
 
-int vk_mem_mirror_pending(void) { return npend; }
+int vk_mem_mirror_pending(void) { return npend + ncow_sp; }
 
-void vk_mem_mirror_prologue(VkCommandBuffer cb) {
-    if (!npend) return;
+// Issue 210: the prologue's copies used to read the imported guest buffer when the GPU reached them. A GPU-bound game
+// (100% load at 1440p and up, Mailbox or no frame limit) runs one or two submissions behind, and by then the game has
+// rewritten those vertex and storage pages for the next frame: whole meshes drawn from half-written data (polygons
+// stretched across the screen). Now the replay copies the pages into a staging buffer at the submit (CPU memcpy, the
+// bytes as the game left them when it submitted) and the GPU copies the staging buffer. A batch over SNAP_MAX (the first
+// use of a big pool, at load) keeps the live copy. XCX_MIRROR_SNAPSHOT=0: the old live copies.
+// With XCX_MIRROR_COW on, both run and cover different pages: the pages mirror_sync reads while the replay records
+// (cowq) go through the copy-on-write saved copies, which hold the bytes as of the game's submit even though the
+// replay records up to a frame later, and land in cow_sp; this snapshot covers pend, the ranges copy-on-write leaves
+// live (first uses, flushed ranges). Taken at the record rather than the submit there, it is still earlier than the
+// GPU's read. The prologue copies pend first and cow_sp after a barrier, so the saved copies win where they overlap.
+#define SNAP_MAX (64ull << 20)
+typedef struct { const uint8_t *src; uint64_t pos, len; } SnapPiece;
+typedef struct {
+    VkBuffer buf;
+    VmaAllocation alloc;
+    const uint8_t *map;                // check mode: the snapshot, and where each piece came from
+    SnapPiece *pc;
+    int npc, cpc;
+} SnapBuf;
+static volatile int64_t sc_subs, sc_changed_subs, sc_changed_bytes, sc_bytes;   // check mode, since the last log
+// Write-backs (vk_mem_mirror_end) of submissions the GPU may not have run yet: guest memory there gets the GPU's
+// bytes only when it does, so a snapshot would copy the bytes from before over the mirror. The bytes one covers keep
+// the live copy, which runs after the write-back in queue order.
+typedef struct { PoolRec *r; uint64_t off, size, fence; } WbPend;
+static WbPend *wbp;                    // replay
+static int nwbp, cwbp;
+static MRange *live;                   // replay: this prologue's ranges that keep the live copy
+static int nlive, clive;
+
+static void wbp_prune(void) {
+    uint64_t done = vk_sync_fence_done();
+    int k = 0;
+    for (int j = 0; j < nwbp; j++)
+        if (wbp[j].fence > done) wbp[k++] = wbp[j];
+    nwbp = k;
+}
+
+static void snap_free(void *arg) {   // completion thread, once the submission that copied from it is done
+    SnapBuf *sb = arg;
+    if (sb->pc) {   // check mode: bytes the CPU changed between the submit and the GPU finishing the submission
+        int64_t changed = 0, total = 0;
+        for (int i = 0; i < sb->npc; i++) {
+            const SnapPiece *p = &sb->pc[i];
+            total += (int64_t)p->len;
+            for (uint64_t o = 0; o < p->len; o += 256) {
+                uint64_t n = p->len - o < 256 ? p->len - o : 256;
+                if (memcmp(sb->map + p->pos + o, p->src + o, (size_t)n)) changed += (int64_t)n;
+            }
+        }
+        plat_inc64(&sc_subs);
+        plat_add64(&sc_bytes, total);
+        if (changed) plat_inc64(&sc_changed_subs), plat_add64(&sc_changed_bytes, changed);
+        free(sb->pc);
+    }
+    vmaDestroyBuffer(vk_ctx()->vma, sb->buf, sb->alloc);
+    free(sb);
+}
+
+// Merges a[] (sorted by range_cmp) as copy_ranges does; returns the merged bytes.
+static uint64_t merged_bytes(const MRange *a, int n) {
+    uint64_t total = 0, end = 0;
+    const PoolRec *cur = NULL;
+    for (int i = 0; i < n; i++) {
+        uint64_t lim = a[i].r->import_hi - a[i].r->import_lo, lo = a[i].off, hi = a[i].off + a[i].size;
+        if (hi > lim) hi = lim;
+        if (lo >= hi) continue;
+        if (a[i].r != cur) cur = a[i].r, end = 0;
+        else if (lo < end) lo = end;
+        if (hi > lo) total += hi - lo;
+        if (hi > end) end = hi;
+    }
+    return total;
+}
+
+static void live_add(PoolRec *r, uint64_t off, uint64_t size) {
+    if (nlive == clive) grow((void **)&live, &clive, sizeof *live);
+    live[nlive++] = (MRange){r, off, size};
+}
+
+// Moves the bytes of m that a pending write-back covers into live[] and appends the rest, split around them, to
+// keep[]. Only those bytes need the queue order: the rest of a page next to a GPU-written range is the game's own data.
+static MRange *keep;
+static int nkeep, ckeep;
+static void wb_split(MRange m) {
+    while (m.size) {
+        uint64_t lo = m.off + m.size, hi = lo;   // the first pending write-back in m, clipped
+        for (int j = 0; j < nwbp; j++) {
+            if (wbp[j].r != m.r || wbp[j].off >= m.off + m.size || wbp[j].off + wbp[j].size <= m.off) continue;
+            uint64_t a = wbp[j].off > m.off ? wbp[j].off : m.off, b = wbp[j].off + wbp[j].size;
+            if (b > m.off + m.size) b = m.off + m.size;
+            if (a < lo) lo = a, hi = b;
+            else if (a == lo && b > hi) hi = b;
+        }
+        if (lo > m.off) {
+            if (nkeep == ckeep) grow((void **)&keep, &ckeep, sizeof *keep);
+            keep[nkeep++] = (MRange){m.r, m.off, lo - m.off};
+        }
+        if (hi > lo) live_add(m.r, lo, hi - lo);
+        m.size = m.off + m.size - hi;
+        m.off = hi;
+    }
+}
+
+// Records the copies of a[] (n > 0) from a snapshot taken now, except the bytes that a pending write-back covers,
+// which it moves into live[] for the caller's copy_ranges. Ranges of SNAP_BIG and up (a pool's first use, at load)
+// go live when the batch exceeds SNAP_MAX, and the whole batch when the rest still does.
+#define SNAP_BIG (4ull << 20)
+static void snap_ranges(VkCommandBuffer cb, MRange *a, int n, uint64_t fence) {
+    uint64_t t0 = qpc();
+    wbp_prune();
+    nlive = 0;
+    if (nwbp) {
+        nkeep = 0;
+        for (int i = 0; i < n; i++) wb_split(a[i]);
+        a = keep, n = nkeep;
+    }
+    qsort(a, (size_t)n, sizeof *a, range_cmp);
+    if (merged_bytes(a, n) > SNAP_MAX) {
+        int k = 0;
+        for (int i = 0; i < n; i++)
+            if (a[i].size >= SNAP_BIG) live_add(a[i].r, a[i].off, a[i].size);
+            else a[k++] = a[i];
+        n = k;
+    }
+    if (!n) return;
+    uint64_t total = merged_bytes(a, n);
+    SnapBuf *sb = total && total <= SNAP_MAX ? calloc(1, sizeof *sb) : NULL;
+    if (!sb) {
+        uint64_t b0 = mrep.upload_bytes;
+        copy_ranges(cb, a, n, 1, &mrep.upload_bytes, &mrep.upload_copies);
+        mrep.live_bytes += mrep.upload_bytes - b0;
+        return;
+    }
+    uint8_t *dst = vk_staging(total, &sb->buf, &sb->alloc);
+    if (mirror_snap_check) sb->map = dst;
+    uint64_t pos = 0;
+    for (int i = 0; i < n;) {
+        PoolRec *r = a[i].r;
+        uint64_t lim = r->import_hi - r->import_lo, end = 0;
+        int k = 0;
+        for (; i < n && a[i].r == r; i++) {
+            uint64_t lo = a[i].off, hi = a[i].off + a[i].size;
+            if (hi > lim) hi = lim;
+            if (lo < end) lo = end;
+            if (lo >= hi) continue;
+            end = hi;
+            memcpy(dst + pos, (const uint8_t *)(uintptr_t)(r->import_lo + lo), (size_t)(hi - lo));
+            if (sb->map) {
+                if (sb->npc == sb->cpc) grow((void **)&sb->pc, &sb->cpc, sizeof *sb->pc);
+                sb->pc[sb->npc++] = (SnapPiece){(const uint8_t *)(uintptr_t)(r->import_lo + lo), pos, hi - lo};
+            }
+            if (k && mregions[k - 1].dstOffset + mregions[k - 1].size == lo) mregions[k - 1].size += hi - lo;
+            else {
+                if (k == cregions) grow((void **)&mregions, &cregions, sizeof *mregions);
+                mregions[k++] = (VkBufferCopy){pos, lo, hi - lo};
+            }
+            pos += hi - lo;
+        }
+        if (!k) continue;
+        vkCmdCopyBuffer(cb, sb->buf, r->mbuf, (uint32_t)k, mregions);
+        mrep.upload_copies += (uint64_t)k;
+    }
+    vmaFlushAllocation(vk_ctx()->vma, sb->alloc, 0, VK_WHOLE_SIZE);
+    mrep.upload_bytes += total;
+    mrep.snap_bytes += total;
+    mrep.snap_t += qpc() - t0;
+    vk_completion_add(fence, snap_free, sb);
+}
+
+void vk_mem_mirror_prologue(VkCommandBuffer cb, uint64_t fence) {
+    if (!npend && !ncow_sp) return;
     mbarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
              VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    copy_ranges(cb, pend, npend, 1, &mrep.upload_bytes, &mrep.upload_copies);
+    uint64_t b0 = mrep.upload_bytes;
+    if (npend && !mirror_snap) copy_ranges(cb, pend, npend, 1, &mrep.upload_bytes, &mrep.upload_copies);
+    else if (npend) {
+        snap_ranges(cb, pend, npend, fence);
+        b0 = mrep.upload_bytes;   // snap_ranges counted its own live copies
+        if (nlive) {   // after the snapshot's copies: a big live range may cover some of them
+            mbarrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            qsort(live, (size_t)nlive, sizeof *live, range_cmp);
+            copy_ranges(cb, live, nlive, 1, &mrep.upload_bytes, &mrep.upload_copies);
+        }
+        nlive = 0;
+    }
+    mrep.live_bytes += mrep.upload_bytes - b0;
+    if (npend && ncow_sp)   // the staged bytes win where a live copy overlaps them
+        mbarrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (ncow_sp) cow_record(cb);
     mbarrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
              VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     npend = 0;
@@ -1708,7 +2222,23 @@ int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence) {
     if (nwbl) {
         mbarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
                  VK_ACCESS_2_TRANSFER_READ_BIT);
-        for (int i = 0; i < nwbl; i++) wbl[i].r->wb_sub = msub;
+        if (mirror_snap) wbp_prune();
+        for (int i = 0; i < nwbl; i++) {
+            wbl[i].r->wb_sub = msub;
+            if (!mirror_snap) continue;
+            if (nwbp == cwbp) grow((void **)&wbp, &cwbp, sizeof *wbp);
+            wbp[nwbp++] = (WbPend){wbl[i].r, wbl[i].off, wbl[i].size, fence};
+        }
+        if (cow_on) {
+            WbEnt *e = calloc(1, sizeof *e);
+            if (e) e->r = malloc((size_t)nwbl * sizeof(MRange));
+            if (!e || !e->r) rt_fatal("vk: out of memory (mirror write-backs)");
+            memcpy(e->r, wbl, (size_t)nwbl * sizeof(MRange));
+            e->n = nwbl;
+            if (nwbe == cwbe) grow((void **)&wbe, &cwbe, sizeof *wbe);
+            wbe[nwbe++] = e;
+            vk_completion_add(fence, wb_signal, e);
+        }
         mrep.wb_ranges += (uint64_t)nwbl;
         rec += copy_ranges(cb, wbl, nwbl, 0, &mrep.wb_bytes, &mrep.wb_copies) + 2;
         mbarrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -1717,6 +2247,7 @@ int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence) {
         nwbl = 0;
     }
     if (mirror_verify) rec += verify_record(cb, fence);
+    if (cow_on) cow_retire(fence);
     plat_mutex_lock(&mirror_stat_lock);
     uint64_t *d = (uint64_t *)&macc, *s = (uint64_t *)&mrep;
     for (size_t i = 0; i < sizeof macc / sizeof(uint64_t); i++) d[i] += s[i];
@@ -1752,8 +2283,13 @@ static void mirror_log(uint64_t frame) {
     double f = frame > last ? (double)(frame - last) : 1.0, M = 1048576.0;
     last = frame;
     uint64_t fc = (uint64_t)plat_xchg64(&m_flush_calls, 0), fb = (uint64_t)plat_xchg64(&m_flush_bytes, 0);
-    char ver[160] = "";
-    if (mirror_verify)
+    char ver[400] = "";
+    if (mirror_snap_check) {
+        int64_t n = plat_xchg64(&sc_subs, 0), cn = plat_xchg64(&sc_changed_subs, 0);
+        int64_t cb = plat_xchg64(&sc_changed_bytes, 0), tb = plat_xchg64(&sc_bytes, 0);
+        snprintf(ver, sizeof ver, "; snapshot check: %lld of %lld submissions had pages rewritten before their fence, "
+                 "%.3f of %.3f MiB", (long long)cn, (long long)n, cb / M, tb / M);
+    } else if (mirror_verify)
         snprintf(ver, sizeof ver, "; verify: pages compared %lld, skipped %lld (written since), mismatches %lld",
                  (long long)plat_xchg64(&v_pages, 0), (long long)plat_xchg64(&v_skipped, 0),
                  (long long)plat_xchg64(&v_mismatch, 0));
@@ -1761,14 +2297,16 @@ static void mirror_log(uint64_t frame) {
            "budget %lld (%.1f MiB), untracked "
            "%lld, overlapping %lld, failed %lld; per frame: submits %.2f, syncs %.1f, upload %.3f MiB in %.1f ranges, "
            "first use %.2f pools %.3f MiB, write-back %.3f MiB in %.1f ranges, flush calls %.1f (%.3f MiB), queries "
-           "%.1f pre-snap (%.1f MiB) + %.1f sync, prologues %.2f, tracking cpu %.3f ms (pre-snap %.3f, syncs %.3f)%s",
+           "%.1f pre-snap (%.1f MiB) + %.1f sync, prologues %.2f, tracking cpu %.3f ms (pre-snap %.3f, syncs %.3f); upload "
+           "snapshot %.3f MiB (%.3f ms), live %.3f MiB%s",
            (unsigned long long)frame, (long long)m_live_n, m_live_bytes / M, (long long)m_host_n, m_host_bytes / M,
            (long long)m_refused_n[MR_BUDGET],
            m_refused_bytes[MR_BUDGET] / M, (long long)m_refused_n[MR_UNTRACKED], (long long)m_refused_n[MR_OVERLAP],
            (long long)m_refused_n[MR_ALLOC], a.subs / f, a.syncs / f, a.upload_bytes / f / M, a.upload_copies / f,
            a.first_n / f, a.first_bytes / f / M, a.wb_bytes / f / M, a.wb_copies / f, fc / f, fb / f / M,
            a.presnap_queries / f, a.presnap_bytes / f / M, a.sync_queries / f, a.prologues / f, qpc_ms(a.presnap_t + a.sync_t) / f,
-           qpc_ms(a.presnap_t) / f, qpc_ms(a.sync_t) / f, ver);
+           qpc_ms(a.presnap_t) / f, qpc_ms(a.sync_t) / f, a.snap_bytes / f / M, qpc_ms(a.snap_t) / f, a.live_bytes / f / M,
+           ver);
 }
 
 // With XCX_TRACE=perf every 600 frames: what holds device-local memory, to see what grows over a long session.
@@ -2115,7 +2653,7 @@ void vk_mem_shutdown(void) {
     plat_mutex_lock(&pool_lock);
     for (int i = 0; i < pool_index.n; i++) destroy_rec(c, pool_index.e[i].buf);
     pool_index.n = 0;
-    nm = npend = nwbl = 0;   // mirrors went with their pools
+    nm = npend = nwbl = ncow_sp = 0;   // mirrors went with their pools
     plat_mutex_lock(&shadow_lock);
     for (int i = 0; i < nspend; i++) free(spend[i].base);
     nstouch = nspend = 0;   // shadows too

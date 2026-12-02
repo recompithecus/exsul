@@ -197,6 +197,15 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(e.exception.id, 'state.newer_format')
 
 
+class LayoutTest(unittest.TestCase):
+    def test_linux_dev_layout_builds(self):
+        # Built on every system, so a field Layout drops is caught on Windows too; it only reads VERSION and git.
+        from installer import layout
+        lay = layout.dev_layout_posix(ROOT)
+        self.assertTrue(lay.dev)
+        self.assertEqual(lay.ini_example, ROOT / 'xcx.ini.example')
+
+
 class IniTest(unittest.TestCase):
     EXAMPLE = '[display]\n# vk_present = mailbox\n\n[language]\n# locale = en-US\n# lang = en-US\n# x = 1\n'
 
@@ -213,9 +222,17 @@ class IniTest(unittest.TestCase):
         self.assertEqual(ini.get_language(out), 'de')
 
     def test_missing_section_is_added(self):
-        self.assertEqual(ini.set_language('fps60 = 0\n', 'fr'), 'fps60 = 0\n\n[language]\nlang = fr\n')
+        self.assertEqual(ini.set_language('fps60 = 0\n', 'fr'), 'fps60 = 0\n\n[game]\nlang = fr\n')
+        self.assertEqual(ini.set_language('[game]\ncheats = 1\n', 'fr'), '[game]\nlang = fr\ncheats = 1\n')
+        # an older layout's [language] without a lang line: [game], where the game's own save puts it too (cfg.c)
         self.assertEqual(ini.set_language('[language]\nlocale = de-DE\n', 'fr'),
-                         '[language]\nlang = fr\nlocale = de-DE\n')
+                         '[language]\nlocale = de-DE\n\n[game]\nlang = fr\n')
+
+    def test_example_has_lang_under_game(self):
+        text = (Path(__file__).resolve().parent.parent / 'xcx.ini.example').read_text(encoding='utf-8')
+        out = ini.set_language(text, 'de')
+        game = out.replace('\r\n', '\n').split('[game]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('\nlang = de\n', '\n' + game)
 
     def test_write_keeps_user_lines(self):
         with tempfile.TemporaryDirectory() as d:
@@ -250,6 +267,22 @@ class EventsTest(unittest.TestCase):
             self.assertIn('40 GB needed, 3 GB free', log)
             self.assertIn('[check.disk_space]', log)
 
+    def test_progress_lines_are_for_a_launcher_and_not_json(self):
+        out = io.StringIO()
+        rep = Reporter(out=out, lines=True)
+        rep.emit('start', release='1', mode='install', dev=False, dest='x', log='y', steps=['check', 'extract'])
+        rep.step('check', 'done', seconds=1)
+        rep.progress('extract', 'copy', 5, 10, 'bytes', force=True)
+        lines = out.getvalue().splitlines()
+        self.assertEqual([line.split()[0] for line in lines], ['progress'] * 3)
+        self.assertEqual([line.split()[1] for line in lines], ['0', '0.500', '0.750'])
+
+    def test_progress_lines_name_a_failure_in_words(self):
+        out = io.StringIO()
+        rep = Reporter(out=out, lines=True)
+        rep.error('check.lang_missing', {})
+        self.assertTrue(out.getvalue().startswith('error: '))
+
     def test_catalog_has_every_id_the_code_uses(self):
         catalog = json.loads((ROOT / 'installer' / 'text' / 'en.json').read_text(encoding='utf-8'))
         used = set()
@@ -258,6 +291,244 @@ class EventsTest(unittest.TestCase):
             used |= set(re.findall(r"warning\('([a-z_.]+)'", path.read_text()))
             used |= {f'phase.{s}.{p}' for s, p in re.findall(r"progress\('(\w+)', '(\w+)'[,)]", path.read_text())}
         self.assertEqual(sorted(i for i in used if i not in catalog), [])
+
+
+class KeysTest(unittest.TestCase):
+    """#158: a title.keys picked for prod.keys is named as such. The keys here are made up."""
+
+    def inputs_error(self, text):
+        from installer import steps
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name in ('base.nsp', 'update.nsp'):
+                (d / name).write_bytes(b'')
+            (d / 'keys.txt').write_text(text, encoding='utf-8')
+            options = SimpleNamespace(base=d / 'base.nsp', update=d / 'update.nsp', keys=d / 'keys.txt')
+            with self.assertRaises(runner.InstallError) as e:
+                steps.Check().inputs(SimpleNamespace(options=options))
+            return e.exception.args[0]
+
+    def test_title_keys_is_named(self):
+        title = ''.join(f'{i:032x} = {i * 7:032X}\n' for i in range(1, 4))
+        self.assertEqual(self.inputs_error(title), 'check.keys_title_keys')
+        self.assertEqual(self.inputs_error('\ufeff' + title.replace('\n', '\r\n')), 'check.keys_title_keys')
+
+    def test_other_keys_without_header_key(self):
+        self.assertEqual(self.inputs_error('key_area_key_application_00 = ' + '0' * 32 + '\n'),
+                         'check.keys_no_header_key')
+        self.assertEqual(self.inputs_error(''), 'check.keys_no_header_key')
+
+
+class PrepareTest(unittest.TestCase):
+    """#223: a new release's translator, rebuilt from the same sources, keeps the shader cache; another one clears it."""
+
+    def run_prepare(self, old_exe, old_id, new_exe, new_id):
+        from installer import steps
+        with tempfile.TemporaryDirectory() as tmp:
+            root, dest = Path(tmp) / 'release', Path(tmp) / 'install'
+            for d, exe, xid in ((root, new_exe, new_id), (dest, old_exe, old_id)):
+                d.mkdir()
+                (d / steps.XLATE).write_bytes(exe)
+                if xid is not None:
+                    (d / steps.XLATE).with_suffix('.id').write_text(xid + '\n', encoding='ascii')
+            (dest / 'shader-cache').mkdir()
+            (dest / 'shader-cache' / 'a.spv').write_bytes(b'x')
+            ctx = SimpleNamespace(dest=dest, layout=SimpleNamespace(xlate=root / steps.XLATE, root=root, dev=False),
+                                  reporter=SimpleNamespace(progress=lambda *a, **k: None))
+            source_files, steps.source_files = steps.source_files, lambda root, dev: []
+            try:
+                steps.Prepare().run(ctx)
+            finally:
+                steps.source_files = source_files
+            self.assertEqual((dest / steps.XLATE).read_bytes(), new_exe)
+            return (dest / 'shader-cache' / 'a.spv').is_file()
+
+    def test_rebuilt_translator_keeps_the_cache(self):
+        self.assertTrue(self.run_prepare(b'build 1', 'ab' * 32, b'build 2', 'AB' * 32))
+
+    def test_other_translator_clears_the_cache(self):
+        self.assertFalse(self.run_prepare(b'build 1', 'ab' * 32, b'build 2', 'cd' * 32))
+
+    def test_without_ids_the_exe_decides(self):
+        self.assertTrue(self.run_prepare(b'same', None, b'same', None))
+        self.assertFalse(self.run_prepare(b'build 1', None, b'build 2', None))
+        self.assertFalse(self.run_prepare(b'build 1', 'ab' * 32, b'build 2', None))
+
+
+class CliTest(unittest.TestCase):
+    def test_auto_language_keeps_the_one_in_the_ini(self):
+        from installer.cli import auto_language
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'xcx.ini').write_text('[language]\nlang = de\n', encoding='utf-8')
+            self.assertEqual(auto_language(Path(d), {'lang': 'ja'}), 'de')
+
+    def test_auto_language_falls_back_to_the_recorded_one(self):
+        from installer.cli import auto_language
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(auto_language(Path(d), {'lang': 'ja'}), 'ja')
+
+    def test_auto_language_never_keeps_russian(self):
+        # issue #58: the game stops before the title in Russian; an older setup wrote lang = ru
+        from installer import ini
+        from installer.cli import auto_language
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(auto_language(Path(d), {'lang': 'ru'}), 'en-US')
+            (Path(d) / 'xcx.ini').write_text('[language]\nlang = ru\n', encoding='utf-8')
+            self.assertEqual(auto_language(Path(d), None), 'en-US')
+        self.assertNotIn('ru', ini.PLAYABLE)
+        self.assertEqual(ini.playable('nl'), 'nl')
+
+    def test_old_chinese_codes_become_the_ones_the_game_knows(self):
+        # issue #172: the game stops before the title with zh-CN or zh-TW
+        from installer import ini
+        from installer.cli import auto_language
+        self.assertEqual(ini.playable('zh-CN'), 'zh-Hans')
+        self.assertEqual(ini.playable('zh-TW'), 'zh-Hant')
+        self.assertEqual(ini.playable('zh-Hans'), 'zh-Hans')
+        self.assertNotIn('zh-CN', ini.PLAYABLE)
+        self.assertNotIn('zh-TW', ini.PLAYABLE)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'xcx.ini').write_text('[language]\nlang = zh-CN\n', encoding='utf-8')
+            self.assertEqual(auto_language(Path(d), None), 'zh-Hans')
+
+    def test_auto_language_on_a_fresh_folder_is_a_game_language(self):
+        from installer import ini
+        from installer.cli import auto_language
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIn(auto_language(Path(d), None), ini.LANGUAGES)
+
+
+class RecentTest(unittest.TestCase):
+    """installer/recent.py: the paths of the last install, filled in by the next setup window (issue #155)."""
+
+    def setUp(self):
+        import os
+        import shutil
+        from unittest import mock
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.file = self.tmp / 'cfg' / 'setup.json'
+        patch = mock.patch.dict(os.environ, {'XCX_SETUP_RECENT': str(self.file)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.dest = self.tmp / 'XCX'
+        self.dest.mkdir()
+        self.src = {}
+        for name in ('base', 'update', 'dlc', 'keys'):
+            f = self.tmp / f'{name}.bin'
+            f.write_text('x', encoding='utf-8')
+            self.src[name] = str(f)
+
+    def installed(self, paths=None):
+        data = state.empty('test')
+        if paths is not None:
+            data['paths'] = paths
+        state.save(self.dest, data)
+
+    def test_default_location_is_per_user(self):
+        import os
+        from unittest import mock
+        from installer import recent
+        with mock.patch.dict(os.environ, {'XCX_SETUP_RECENT': '', 'APPDATA': 'C:/Users/p/AppData/Roaming',
+                                          'XDG_CONFIG_HOME': '/home/p/.config'}):
+            want = (Path('C:/Users/p/AppData/Roaming/XCX Recomp/setup.json') if os.name == 'nt'
+                    else Path('/home/p/.config/xcx-recomp/setup.json'))
+            self.assertEqual(recent.path(), want)
+
+    def test_nothing_recorded(self):
+        from installer import recent
+        self.assertEqual(recent.load(), {})
+
+    def test_round_trip(self):
+        from installer import recent
+        self.installed()
+        recent.save(str(self.dest), self.src)
+        stored = json.loads(self.file.read_text(encoding='utf-8'))
+        self.assertEqual(stored['format'], 1)
+        self.assertEqual(recent.load(), {'dest': str(self.dest), **self.src})
+        self.assertFalse(self.file.with_name('setup.json.tmp').exists())
+
+    def test_keys_contents_never_stored(self):
+        from installer import recent
+        Path(self.src['keys']).write_text('header_key = 00112233' + chr(10), encoding='utf-8')
+        recent.save(str(self.dest), self.src)
+        self.assertNotIn('00112233', self.file.read_text(encoding='utf-8'))
+
+    def test_empty_field_keeps_saved_value(self):
+        from installer import recent
+        self.installed()
+        recent.save(str(self.dest), self.src)
+        recent.save(str(self.dest), {'base': '', 'update': '  ', 'dlc': '', 'keys': self.src['keys']})
+        self.assertEqual(recent.load()['base'], self.src['base'])
+
+    def test_gone_paths_stay_empty(self):
+        import os
+        from installer import recent
+        self.installed()
+        recent.save(str(self.dest), self.src)
+        os.remove(self.src['update'])
+        loaded = recent.load()
+        self.assertNotIn('update', loaded)
+        self.assertEqual(loaded['base'], self.src['base'])
+
+    def test_folder_without_state_is_not_filled(self):
+        from installer import recent
+        recent.save(str(self.dest), self.src)
+        loaded = recent.load()
+        self.assertNotIn('dest', loaded)
+        self.assertEqual(loaded['keys'], self.src['keys'])   # the paths of a run that stopped before its first save
+
+    def test_folder_record_wins(self):
+        from installer import recent
+        other = self.tmp / 'other-update.nsp'
+        other.write_text('y', encoding='utf-8')
+        self.installed({'update': str(other), 'dlc': [str(self.tmp / 'gone.nsp'), self.src['dlc']]})
+        recent.save(str(self.dest), self.src)
+        loaded = recent.load()
+        self.assertEqual(loaded['update'], str(other))
+        self.assertEqual(loaded['dlc'], self.src['dlc'])
+        self.assertEqual(loaded['base'], self.src['base'])   # not in the folder's record: from the per-user file
+
+    def test_from_folder(self):
+        from installer import recent
+        self.installed({'base': self.src['base'], 'keys': str(self.tmp / 'moved.keys')})
+        self.assertEqual(recent.from_folder(str(self.dest)), {'base': self.src['base']})
+        self.assertEqual(recent.from_folder(str(self.tmp / 'nothing')), {})
+
+    def test_bad_values_dropped(self):
+        from installer import recent
+        self.installed()
+        self.file.parent.mkdir(parents=True)
+        for record in ({'dest': str(self.dest), 'base': 5, 'update': 'rel/x.nsp', 'keys': [1], 'dlc': None},
+                       {'dest': str(self.dest), 'base': self.src['base'] + chr(0) + 'x', 'keys': str(self.tmp)}):
+            self.file.write_text(json.dumps(record), encoding='utf-8')
+            self.assertEqual(recent.load(), {'dest': str(self.dest)})
+        for text in ('', 'not json', '[1, 2]', '{"dest": "relative"}'):
+            self.file.write_text(text, encoding='utf-8')
+            self.assertEqual(recent.load(), {}, text)
+
+    def test_blocked_load_fills_nothing(self):
+        import time
+        from unittest import mock
+        from installer import recent
+        with mock.patch.object(recent, 'load', side_effect=lambda: time.sleep(3) or {'dest': 'x'}):
+            t0 = time.monotonic()
+            self.assertEqual(recent.load_bounded(0.2), {})
+            self.assertLess(time.monotonic() - t0, 2)
+        with mock.patch.object(recent, 'load', return_value={'dest': 'x'}):
+            self.assertEqual(recent.load_bounded(), {'dest': 'x'})
+
+    def test_merge_paths(self):
+        from installer import recent
+        given = SimpleNamespace(game=None, base=Path(self.src['base']), update=Path(self.src['update']),
+                                dlc=[Path(self.src['dlc'])], keys=Path(self.src['keys']))
+        paths = recent.merge_paths(None, given)
+        self.assertEqual(paths, {**self.src, 'dlc': [self.src['dlc']]})
+        # an update given only --dest keeps them; a file that does not exist is not recorded
+        only_dest = SimpleNamespace(game=None, base=None, update=self.tmp / 'gone.nsp', dlc=None, keys=None)
+        self.assertEqual(recent.merge_paths(paths, only_dest), paths)
+        folder = SimpleNamespace(game=self.tmp, base=None, update=None, dlc=None, keys=None)
+        self.assertEqual(recent.merge_paths(paths, folder)['base'], str(self.tmp))
 
 
 if __name__ == '__main__':

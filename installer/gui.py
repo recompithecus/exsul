@@ -6,6 +6,14 @@ this file only draws. The window text is in installer/text/<en|ru>.json under "u
 
     --selftest [--shots DIR]   build every screen in both languages and close by itself (PNG per screen with --shots)
     --lang en|ru               window language (default: the Windows display language)
+    --dest DIR                 the install folder to show (default: the one Setup finds, installer/play.py)
+    --play                     start the game when this release built it in that folder, without a window; else open
+                               the window there and start the game once the setup has finished
+    any other argument         goes to the game when Setup starts it (also after --): --fullscreen, --set KEY=VALUE
+
+On start, a finished build of this release in --dest, the remembered install folder (installer/recent.py) or
+beside Setup (installer/play.py find) opens the Play screen: Play starts
+the game, hides the window and waits for the game; Update / reinstall opens the form for that folder.
 """
 import argparse
 import json
@@ -22,13 +30,18 @@ except ImportError:
     ImageGrab = None
 
 from . import ini
+from . import play as plays
+from . import theme
+from .events import GAME_EXE
+from .gui_mods import ModsWindow
 from . import layout as layouts
+from . import recent
 from .guilogic import (DONE, FAILED, PENDING, RUNNING, SKIPPED, UI_LANGUAGES, Catalog, Form, Model, Process,
                        amount, default_game_language, describe_event, parse_line, windows_ui_language)
 
 POLL_MS = 100
 GLYPH = {PENDING: '\u25cb', RUNNING: '\u25b6', DONE: '\u2714', SKIPPED: '\u2013', FAILED: '\u2716'}
-COLOR = {PENDING: '#808080', RUNNING: '#1a5fb4', DONE: '#26a269', SKIPPED: '#808080', FAILED: '#c01c28'}
+COLOR = {PENDING: theme.DIM, RUNNING: theme.RUN, DONE: theme.OK, SKIPPED: theme.DIM, FAILED: theme.ERROR}
 PAD = 14
 
 
@@ -42,13 +55,14 @@ def fix_tcl_paths():
 
 
 class App:
-    def __init__(self, root, ui_lang, layout, run_args=None):
+    def __init__(self, root, ui_lang, layout, run_args=None, remember=True, game_args=(), dest=None, auto_play=False):
         self.root, self.layout = root, layout
+        self.remember = remember         # read and write the per-user file of the last install (installer/recent.py)
         self.cat = Catalog(ui_lang)
         self.model = Model()
         self.process = None
         self.closing = False
-        self.run_args = run_args or {}   # extra CLI options for tests: temp, verify
+        self.run_args = run_args or {}   # extra options: temp and verify for tests, mods_index (--mods-index)
         self.log_entries = []            # events and raw lines of the run, rendered by render_log
         self.bound = []                  # (widget, option, id, params) retranslated on a language switch
         self.vars = {n: tk.StringVar() for n in ('base', 'update', 'dlc', 'keys', 'dest')}
@@ -56,6 +70,10 @@ class App:
         self.lang_code = default_game_language(ui_lang)
         self.screen = None
         self.fitted = None               # the (width, height) fit last gave the window
+        self.game_args = list(game_args)  # passed to the game by Play
+        self.auto_play = auto_play       # --play on a folder that needed the setup first: play once it finished
+        self.game = None                 # the game Play started; the hidden window waits for it
+        self.exit_code = 0
 
         root.title(self.cat('ui.title'))
         icon = layout.runtime / 'xcx.ico'
@@ -67,11 +85,12 @@ class App:
             root.iconphoto(True, self.icon)
         root.protocol('WM_DELETE_WINDOW', self.on_close)
         self.ui_font = 'Segoe UI' if os.name == 'nt' else 'DejaVu Sans'
-        style = ttk.Style(root)
-        style.configure('Title.TLabel', font=(self.ui_font, 15, 'bold'))
-        style.configure('Notice.TLabel', background='#fff3cd', foreground='#664d03', padding=8)
-        style.configure('Err.TLabel', foreground='#c01c28')
-        style.configure('Version.TLabel', foreground='#808080')
+        style = theme.apply(root, self.ui_font)
+        style.configure('Title.TLabel', font=(self.ui_font, 15, 'bold'), foreground=theme.CYAN)
+        style.configure('Notice.TLabel', background=theme.NOTICE_BG, foreground=theme.NOTICE_FG, padding=8)
+        style.configure('Err.TLabel', foreground=theme.ERROR)
+        style.configure('Version.TLabel', foreground=theme.DIM)
+        theme.dark_title_bar(root)
 
         top = ttk.Frame(root, padding=(PAD, PAD, PAD, 0))
         top.pack(fill='x')
@@ -88,10 +107,27 @@ class App:
                             command=self.switch_language).pack(side='left', padx=1)
         self.body = ttk.Frame(root, padding=PAD)
         self.body.pack(fill='both', expand=True)
-        self.frames = {'form': self.build_form(), 'run': self.build_run(), 'finish': self.build_finish()}
+        self.frames = {'form': self.build_form(), 'run': self.build_run(), 'finish': self.build_finish(),
+                       'play': self.build_play()}
         self.vars['lang'].set(self.lang_label(self.lang_code))
+        self.vars['dest'].trace_add('write', lambda *_: self.fill_from_folder())
         self.vars['dest'].trace_add('write', lambda *_: self.refresh_form())
-        self.show('form')
+        self.vars['base'].trace_add('write', lambda *_: self.refresh_form())
+        # The remembered install (installer/recent.py) fills the form, and a finished build of this release in it, in
+        # --dest or beside Setup (installer/play.py find) opens the Play screen instead
+        last = recent.load_bounded() if remember else {}
+        for name in recent.SOURCES:
+            if name in last:
+                self.vars[name].set(last[name])
+        ready, known = plays.find(layout, dest, last.get('dest'))
+        chosen = dest or ready or known or last.get('dest')
+        if chosen:   # dest goes last: its traces fill the empty fields from the folder's record and refresh the form
+            self.vars['dest'].set(os.path.normpath(str(chosen)))
+        if ready is not None and not auto_play:
+            self.refresh_play()
+            self.show('play')
+        else:
+            self.show('form')
 
     # ---- text -----------------------------------------------------------------------------------------------------
 
@@ -117,6 +153,7 @@ class App:
         self.refresh_form()
         self.refresh_run()
         self.refresh_finish()
+        self.refresh_play()
         self.render_log()
 
     def switch_language(self):
@@ -131,7 +168,7 @@ class App:
 
     def fill_languages(self):
         code = self.selected_lang()
-        self.lang_box.configure(values=[self.lang_label(c) for c in ini.LANGUAGES])
+        self.lang_box.configure(values=[self.lang_label(c) for c in ini.PLAYABLE])
         self.vars['lang'].set(self.lang_label(code))
 
     def selected_lang(self):
@@ -179,6 +216,7 @@ class App:
         bar.pack(side='bottom', fill='x', pady=(12, 0))
         self.start_button = self.button(bar, 'ui.start', self.start)
         self.start_button.pack(side='right')
+        self.button(bar, 'ui.mods', self.open_mods).pack(side='left')
         self.form_intro = self.label(f, 'ui.intro', wraplength=620, justify='left')
         self.form_intro.pack(anchor='w', pady=(0, 8))
         self.notice(f).pack(fill='x', pady=(0, 10))
@@ -194,6 +232,8 @@ class App:
             ttk.Entry(grid, textvariable=self.vars[name]).grid(row=i, column=1, sticky='ew', pady=4)
             b = self.button(grid, 'ui.browse', lambda n=name, p=pick_id: self.pick_file(n, p))
             b.grid(row=i, column=2, padx=(8, 0))
+            if name == 'base':   # an extracted game folder instead of the base game file (issue #175)
+                self.button(grid, 'ui.browse_folder', self.pick_game_folder).grid(row=i, column=3, padx=(4, 0))
             self.form_rows[name] = lab
         i = len(rows)
         self.label(grid, 'ui.game_language').grid(row=i, column=0, sticky='w', pady=4)
@@ -205,6 +245,7 @@ class App:
         self.label(grid, 'ui.dest').grid(row=i + 1, column=0, sticky='w', pady=4)
         ttk.Entry(grid, textvariable=self.vars['dest']).grid(row=i + 1, column=1, sticky='ew', pady=4)
         self.button(grid, 'ui.browse', self.pick_dest).grid(row=i + 1, column=2, padx=(8, 0))
+        self.extracted_hint = ttk.Label(f, wraplength=620, justify='left')
         self.dlss_var = tk.BooleanVar(value=True)
         dlss = ttk.Checkbutton(f, variable=self.dlss_var)
         self.bind_text(dlss, 'text', 'ui.dlss')
@@ -212,6 +253,7 @@ class App:
         self.label(f, 'ui.dlss_help', wraplength=600, justify='left').pack(anchor='w', padx=(22, 0))
         self.update_hint = ttk.Label(f, wraplength=620, justify='left')
         self.update_hint.pack(anchor='w', pady=(8, 0))
+        self.extracted_hint.pack(anchor='w', pady=(8, 0))
         self.form_error = ttk.Label(f, style='Err.TLabel', wraplength=620, justify='left')
         self.form_error.pack(anchor='w', pady=(8, 0))
         self.label(f, 'ui.keys_private', wraplength=620, justify='left').pack(anchor='w', pady=(8, 0))
@@ -236,10 +278,11 @@ class App:
         self.bar.pack(fill='x', pady=(4, 6))
         self.space_label = ttk.Label(f, wraplength=620, justify='left')
         self.space_label.pack(anchor='w')
-        self.warn_label = ttk.Label(f, wraplength=620, justify='left', foreground='#9a6700')
+        self.warn_label = ttk.Label(f, wraplength=620, justify='left', foreground=theme.WARN)
         self.warn_label.pack(anchor='w')
         self.log_frame = ttk.Frame(f)
         self.log = tk.Text(self.log_frame, height=10, wrap='word', state='disabled', font=('Consolas' if os.name == 'nt' else 'DejaVu Sans Mono', 9))
+        theme.text_widget(self.log)
         scroll = ttk.Scrollbar(self.log_frame, command=self.log.yview)
         self.log.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right', fill='y')
@@ -247,15 +290,38 @@ class App:
         self.log_open = False
         return f
 
+    def build_play(self):
+        """The first screen when the folder holds a finished build of this release (installer/play.py)."""
+        f = ttk.Frame(self.body)
+        bar = ttk.Frame(f)
+        bar.pack(side='bottom', fill='x', pady=(12, 0))
+        self.play_button = self.button(bar, 'ui.play', self.play)
+        self.play_button.pack(side='right')
+        self.button(bar, 'ui.close', self.on_close).pack(side='right', padx=(0, 8))
+        self.button(bar, 'ui.reinstall', lambda: self.show('form')).pack(side='left')
+        self.button(bar, 'ui.mods', self.open_mods).pack(side='left', padx=(8, 0))
+        self.label(f, 'ui.play_title', style='Title.TLabel').pack(anchor='w')
+        self.play_text = ttk.Label(f, wraplength=620, justify='left')
+        self.play_text.pack(anchor='w', pady=(8, 8))
+        self.play_error = ttk.Label(f, style='Err.TLabel', wraplength=620, justify='left')
+        self.play_error.pack(anchor='w')
+        self.label(f, 'ui.play_hint', wraplength=620, justify='left').pack(anchor='w', pady=(8, 0))
+        return f
+
     def build_finish(self):
         f = ttk.Frame(self.body)
         bar = ttk.Frame(f)
         bar.pack(side='bottom', fill='x', pady=(12, 0))
-        self.button(bar, 'ui.close', self.on_close).pack(side='right')
+        self.finish_play = self.button(bar, 'ui.play', self.play)
+        self.finish_play.pack(side='right')
+        self.finish_close = self.button(bar, 'ui.close', self.on_close)
+        self.finish_close.pack(side='right', padx=(0, 8))
         self.open_button = self.button(bar, 'ui.open_folder', self.open_folder)
         self.open_button.pack(side='right', padx=(0, 8))
         self.back_button = self.button(bar, 'ui.back', lambda: self.show('form'))
         self.back_button.pack(side='left')
+        self.finish_mods = self.button(bar, 'ui.mods', self.open_mods)
+        self.finish_mods.pack(side='left', padx=(8, 0))
         self.finish_title = ttk.Label(f, style='Title.TLabel', wraplength=620, justify='left')
         self.finish_title.pack(anchor='w')
         self.finish_text = ttk.Label(f, wraplength=620, justify='left')
@@ -278,21 +344,37 @@ class App:
         state = form.installed_state()
         if state is not None:
             self.update_hint.configure(text=self.cat('ui.update_mode'))
-            if state.get('lang') in ini.LANGUAGES and not self.lang_touched:
+            if state.get('lang') in ini.PLAYABLE and not self.lang_touched:
                 self.vars['lang'].set(self.lang_label(state['lang']))
         else:
             self.update_hint.configure(text='')
+        self.extracted_hint.configure(text=self.cat('ui.extracted_game') if form.extracted_game() else '')
         self.fit()
 
+    def fill_from_folder(self):
+        """An install folder typed or picked fills the empty file fields with the paths it recorded (xcx-install.json
+        "paths") that still name files; a field the player filled stays as it is."""
+        dest = self.vars['dest'].get().strip()
+        if not self.remember or not dest:
+            return
+        for name, value in recent.from_folder(dest).items():
+            if not self.vars[name].get().strip():
+                self.vars[name].set(value)
+
     def pick_file(self, name, pick_id):
-        types = [(self.cat('ui.type_game'), '*.nsp *.xci'), (self.cat('ui.type_all'), '*.*')]
+        types = [(self.cat('ui.type_game'), '*.nsp *.xci *.nsz *.xcz'), (self.cat('ui.type_all'), '*.*')]
         if name in ('update', 'dlc'):
-            types = [(self.cat('ui.type_nsp'), '*.nsp'), (self.cat('ui.type_all'), '*.*')]
+            types = [(self.cat('ui.type_nsp'), '*.nsp *.nsz'), (self.cat('ui.type_all'), '*.*')]
         if name == 'keys':
             types = [(self.cat('ui.type_keys'), '*.keys'), (self.cat('ui.type_all'), '*.*')]
         path = filedialog.askopenfilename(title=self.cat(pick_id), filetypes=types)
         if path:
             self.vars[name].set(os.path.normpath(path))
+
+    def pick_game_folder(self):
+        path = filedialog.askdirectory(title=self.cat('ui.pick_game_folder'), mustexist=True)
+        if path:
+            self.vars['base'].set(os.path.normpath(path))
 
     def pick_dest(self):
         path = filedialog.askdirectory(title=self.cat('ui.pick_dest'), mustexist=False)
@@ -309,6 +391,8 @@ class App:
             self.fit()
             return
         self.form_error.configure(text='')
+        if self.remember:
+            recent.save(form.dest, {name: getattr(form, name) for name in recent.SOURCES})
         command = form.command(self.layout.python, root=self.layout.root if self.layout.dev else None,
                                temp=self.run_args.get('temp'), verify=self.run_args.get('verify', False))
         self.begin(command, self.layout.root)
@@ -361,6 +445,8 @@ class App:
         self.show('finish')
         if self.closing:
             self.root.destroy()
+        elif self.auto_play and self.model.result == 'ok':
+            self.play()
 
     def feed(self, line):
         """One stdout line of the CLI: an event updates the model and the log, anything else goes to the log as is."""
@@ -485,6 +571,48 @@ class App:
             self.open_button.state(['!disabled'])
         else:
             self.open_button.state(['disabled' if not Path(m.dest or '.').is_dir() else '!disabled'])
+        if result == 'ok' and m.dest and plays.playable(m.dest, self.layout.release):
+            self.finish_play.pack(side='right', before=self.finish_close)
+        else:
+            self.finish_play.pack_forget()
+
+    # ---- play -----------------------------------------------------------------------------------------------------
+
+    def refresh_play(self):
+        self.play_text.configure(text=self.cat('ui.play_text', release=self.layout.release,
+                                               dest=self.vars['dest'].get().strip()))
+
+    def play(self):
+        """Start the game in the install folder with the arguments Setup did not know, hide the window and wait for the
+        game: Setup ends with it, with its exit code."""
+        dest = self.model.dest if self.screen == 'finish' and self.model.dest else self.vars['dest'].get().strip()
+        try:
+            self.game = plays.start(dest, self.game_args)
+        except OSError as e:
+            self.vars['dest'].set(dest)
+            self.refresh_play()
+            self.play_error.configure(text=self.cat('ui.play_failed', path=str(Path(dest) / GAME_EXE),
+                                                    detail=str(e)))
+            self.show('play')
+            return
+        self.root.withdraw()
+        self.root.after(500, self.wait_game)
+
+    def wait_game(self):
+        code = self.game.poll()
+        if code is None:
+            self.root.after(500, self.wait_game)
+            return
+        self.exit_code = code
+        self.root.destroy()
+
+    def open_mods(self):
+        """The Mods window (installer/gui_mods.py) for the install folder in the form, which must hold the game."""
+        dest = self.vars['dest'].get().strip()
+        if not dest or not (Path(dest) / GAME_EXE).is_file():
+            messagebox.showinfo(self.cat('ui.title'), self.cat('ui.mods_need_install'), parent=self.root)
+            return
+        ModsWindow(self.root, self.cat, dest, self.ui_font, index=self.run_args.get('mods_index'))
 
     def open_folder(self):
         dest = self.model.dest
@@ -542,7 +670,7 @@ def selftest(layout, shots=None):
     fix_tcl_paths()
     root = tk.Tk()
     root.geometry('+60+40')
-    app = App(root, 'en', layout)
+    app = App(root, 'en', layout, remember=False)   # the screenshots show no path of the player's
     steps, mixed = [], []
 
     def shot(name):
@@ -601,6 +729,10 @@ def selftest(layout, shots=None):
             app.model.finish(3)
             app.refresh_finish()
             shot(f'finish-cancelled-{tag}')
+            app.vars['dest'].set('Z:/selftest/XCX')
+            app.refresh_play()
+            app.show('play')
+            shot(f'play-{tag}')
             app.toggle_log()
         root.destroy()
 
@@ -610,21 +742,47 @@ def selftest(layout, shots=None):
     return 0 if len(steps) == len(UI_LANGUAGES) and all(steps) and mixed == [False] else 1
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def split_args(argv):
+    """(Setup's arguments, the game's): everything after a lone -- is the game's."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if '--' in argv:
+        i = argv.index('--')
+        return argv[:i], argv[i + 1:]
+    return argv, []
+
+
+def parse(argv=None):
+    """(Setup's options, the game's arguments): what Setup does not know goes to the game (runtime/main.c usage)."""
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     ap.add_argument('--selftest', action='store_true')
     ap.add_argument('--shots', type=Path)
     ap.add_argument('--lang', choices=UI_LANGUAGES)
     ap.add_argument('--root', type=Path)
-    args = ap.parse_args(argv)
+    ap.add_argument('--dest', type=Path, help='install folder')
+    ap.add_argument('--play', action='store_true', help='start the game (after the setup, when it is needed)')
+    ap.add_argument('--mods-index', help='mod library index (format 2 or 3), an https URL or a file '
+                                         '(default: the library on GitHub); '
+                                         'for trying library entries before they are published')
+    own, after = split_args(argv)
+    args, unknown = ap.parse_known_args(own)
+    return args, unknown + after
+
+
+def main(argv=None):
+    args, game_args = parse(argv)
     layout = layouts.find(args.root)
     if args.selftest:
         return selftest(layout, args.shots)
+    if args.play:
+        ready, _ = plays.find(layout, args.dest, recent.load_bounded().get('dest'))
+        if ready is not None:
+            return plays.run(ready, game_args)
     fix_tcl_paths()
     root = tk.Tk()
-    App(root, args.lang or windows_ui_language(), layout)
+    app = App(root, args.lang or windows_ui_language(), layout, game_args=game_args, dest=args.dest,
+              auto_play=args.play, run_args={'mods_index': args.mods_index} if args.mods_index else None)
     root.mainloop()
-    return 0
+    return app.exit_code
 
 
 if __name__ == '__main__':
