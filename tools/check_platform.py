@@ -13,8 +13,21 @@ import re
 import sys
 from pathlib import Path
 
-# Per-file allowlist of shared files that still use Win32, with the reason. Empty: every shared file is portable.
-ALLOWED = {}
+# Per-file allowlist of shared files that still use Win32, with the reason. Each keeps its Win32 side under #ifdef _WIN32
+# beside a POSIX side.
+ALLOWED = {
+    "kernel.c": "the thread dump's host stacks (SuspendThread, GetThreadContext, the exe's unwind tables); elsewhere "
+                "the dump gives the guest call chain alone",
+    "main.c": "Windows-only debugging: the XCX_WATCH write watchpoint and the diagnostics exception handler",
+    "mod_fetch.c": "library mod downloads through WinHTTP (curl through posix_spawnp elsewhere)",
+    "mod_package.c": "a mod package's files read as regular files, no reparse points (open/fstat elsewhere); the mod "
+                     "tests build it without platform/",
+    "mod_provider_platform.c": "native mod providers: opens each path component without following reparse points and "
+                               "loads with LoadLibraryExW (dlopen elsewhere); the mod tests build it without platform/",
+    "mod_settings.c": "a mod's settings file read as a regular file, no reparse points (open/fstat elsewhere); the mod "
+                      "tests build it without platform/",
+    "vk_dlss.c": "finds NVIDIA's NGX core through the registry and loads it (dlopen of libnvidia-ngx.so.1 elsewhere)",
+}
 
 INCLUDE = re.compile(r'^\s*#\s*include\s*[<"](windows|winsock2|ws2tcpip|synchapi|memoryapi|processthreadsapi|'
                      r'fileapi|handleapi|libloaderapi|winbase|winnt)\.h[>"]', re.M)

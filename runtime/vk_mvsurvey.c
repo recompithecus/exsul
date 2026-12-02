@@ -228,6 +228,13 @@ void vk_mvsurvey_draw(VkExec *ex) {
         VkDescriptorBufferInfo bi;
         if (b == BANKS) P.addr = u->addr, P.size = u->size;
         if (b >= BANKS) {   // guest memory as it is now: the survey only compares, a frame late at worst
+            // read only once vk_mem_resolve says the whole block is backed (lead_mats reads all of it, as fs_c3_read
+            // in vk_exec_draw.c checks); otherwise the block counts as unread, as a bank with no snapshot does
+            VkMemSpan ms;
+            if (!vk_mem_resolve(u->addr, u->size, &ms)) {
+                k->have = 0, k->mats = 0;
+                continue;
+            }
             const uint8_t *g = (const uint8_t *)(uintptr_t)u->addr;
             k->have = want, memcpy(k->bytes, g, want);
             k->mats = lead_mats((const float *)g, (uint32_t)(u->size / 4));

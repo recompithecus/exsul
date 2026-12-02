@@ -13,6 +13,19 @@ from it may be shared.
 
 ## Build
 
+To test a branch in a game you already installed with XCX-Setup, you need no toolchain: check out the branch and run
+`<XCX-Setup>\python\python.exe tools\dev_build.py --setup <XCX-Setup> --game <game folder> --install`
+([building.md](building.md#dev-builds-in-one-command), "Dev builds in one command"). The next run of the setup puts the
+release back. For a quick switch, `--install` keeps the exe it replaced as `xcx.exe.release`: rename it back to
+`xcx.exe`.
+
+- Back up `<game folder>\profile` first: it is the dev build's save folder, and a branch that breaks saving can
+  damage your real saves.
+- Only build branches you trust: the branch's own Python (`tools/`, `recomp/`) and the exe it builds run with your
+  rights.
+
+For a build of your own from source:
+
 1. Follow [building.md](building.md): the toolchain, then build steps 1-6 (Python environments, `config.local.toml`
    with your own paths, extraction, the shader translator, lifting and linking, shader preparation). The result is
    `build\<ver>\xcx.exe`, with `<ver>` the game version you built (`v143` or `v121`).
@@ -65,23 +78,9 @@ The line `vk: using gpu N: <name>` says which one ran.
 
 ## Steam Deck
 
-Build or install on Linux ([installer.md](installer.md), "Linux release"), in Desktop Mode. The game then runs in either
-mode; for Game Mode, add `xcx` from the install folder to Steam as a non-Steam game.
-
-The game recognises the Deck (LCD and OLED) and uses its device profile for every setting `xcx.ini` does not set:
-fullscreen, game resolution 1280x720 letterboxed in the 1280x800 screen, the game's own 3D scale, vsync and a 40 fps
-limit. These are starting points, not measurements. What helps most:
-
-1. The performance overlay (F10, or both stick clicks L3 + R3) in full mode: the frame rate, mean and longest frame
-   time over a minute in Lookout Landing, in the Depths and in the Sky, with the settings named.
-2. The same with `fps_limit` 30, 45 and 60 and `render_scale` 50, 67 and game, so the defaults can be picked from
-   measurements. Steam's own performance overlay (the ... button) adds power draw and temperatures.
-3. LCD or OLED, SteamOS version (`uname -r` in Desktop Mode's terminal), and the game update.
-4. Anything that looks stretched or cut off: the game draws 16:9 only, so the profile keeps black bars above and
-   below; `picture_fit = stretch` fills the screen instead.
-
-`device_profile = desktop` in `xcx.ini` turns the profile off; `deck` turns it on elsewhere, to try the Deck's
-settings on a PC.
+[steam-deck.md](steam-deck.md) has the recommended setup (the Linux build, and the *Advanced* setting that lets the Deck
+hold its 40 fps limit), the measurements behind it and the reports that still help: busy places with the performance
+overlay (L3 + R3), a long session on battery, and an LCD Deck's numbers.
 
 ## Switches for the developer's questions
 

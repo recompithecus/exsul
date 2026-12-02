@@ -6,6 +6,15 @@
 // is kept). A name without the XCX_ prefix goes to getenv unchanged. Safe from any thread once cfg_init has returned.
 const char *cfg_get(const char *name);
 
+// 1 when name (with or without XCX_, any case) is a setting the runtime knows: a key xcx.ini may set.
+int cfg_known(const char *name);
+
+// The command line's settings, before mem_init: --set KEY=VALUE (or --set=KEY=VALUE; KEY as in xcx.ini, any case,
+// XCX_ optional), --fullscreen (FULLSCREEN=1) and --windowed (FULLSCREEN=0). Each sets the environment variable
+// XCX_<KEY>, so it wins over xcx.ini like the environment, and is removed from argv (argc updated). 0 after printing
+// the problem to stderr: an unknown key, no '=' or an empty value.
+int cfg_args(int *argc, char **argv);
+
 // Reads xcx.ini once, from mem_init after the address space is claimed and before any setting is read. Logs the file, its key count, unknown keys and environment overrides.
 void cfg_init(void);
 
@@ -31,6 +40,11 @@ const char *cfg_device_profile(void);
 // when missing), comments and every other line stay byte for byte. 1 on success or with nothing to write.
 int cfg_save(void);
 int cfg_save_to(const char *path);
+// Test hooks (test_hooks.c test_hooks_init): while held, cfg_save writes nothing and returns 1, so a test run without
+// its own XCX_INI never writes the player's xcx.ini by any path (a menu row, a plan line, F11's window size, the fps
+// overlay's cycle). The settings it changes hold for that run only. cfg_saves_held says whether they are held.
+void cfg_hold_saves(void);
+int cfg_saves_held(void);
 
 // Reset (the menu's "Reset all settings to defaults"). Removes the active line of each key (names without XCX_, any
 // case) from xcx.ini at the next cfg_save and its value from memory, so the consumer's own default applies again; the

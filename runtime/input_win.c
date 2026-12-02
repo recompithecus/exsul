@@ -82,13 +82,17 @@ uint32_t input_key_char(int key) {
 }
 
 // ---- mouse camera: raw motion accumulated by the window thread, one stick sample per presented frame
+static volatile LONG intent_dx, intent_dy;
 static volatile LONG mouse_dx, mouse_dy;   // raw counts since the last frame sample
 static volatile LONG cur_captured;         // cursor hidden and confined to the client area
 static volatile LONG cur_active;           // WM_ACTIVATEAPP: the window's application is active
-// Bits: CUR_REL, Esc or activation by a click on the title bar or border: until a client click; CUR_ESC, set with CUR_REL
-// by Esc (not when it was already set): closing the menu gives the capture back. One word, changed by one CAS.
+// Bits: CUR_REL, released until a client click: from the start, by Esc, or by activation with a click on the title bar
+// or border; CUR_ESC, set with CUR_REL by Esc (not when it was already set): closing the menu gives the capture back.
+// One word, changed by one CAS. The start is released so that the first activation does not take the mouse away: a
+// player on a controller kept no cursor on the desktop and moved the camera when reaching for the window (issue #58).
+// Losing the focus keeps the state, so Alt+Tab back captures only when the cursor was captured before.
 enum { CUR_REL = 1, CUR_ESC = 2 };
-static volatile LONG cur_rel;
+static volatile LONG cur_rel = CUR_REL;
 static void cur_rel_update(LONG (*f)(LONG)) {
     LONG o, n;
     do { o = cur_rel; n = f(o); } while (n != o && InterlockedCompareExchange(&cur_rel, n, o) != o);
@@ -139,6 +143,10 @@ int input_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res) {
         UINT sz = sizeof ri;
         if (cur_captured && GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
             ri.header.dwType == RIM_TYPEMOUSE && !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+            if (ri.header.hDevice) {
+                InterlockedAdd(&intent_dx, ri.data.mouse.lLastX);
+                InterlockedAdd(&intent_dy, ri.data.mouse.lLastY);
+            }
             InterlockedAdd(&mouse_dx, ri.data.mouse.lLastX);
             InterlockedAdd(&mouse_dy, ri.data.mouse.lLastY);
         }
@@ -160,7 +168,6 @@ int input_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res) {
         if (LOWORD(l) != HTCLIENT) cur_rel_update(rel_title);
         break;
     case WM_ACTIVATEAPP:
-        if (!w) cur_rel_update(rel_clear);   // Alt+Tab back in captures again
         InterlockedExchange(&cur_active, w != 0);
         cursor_update(h);
         break;
@@ -211,3 +218,22 @@ void ikb_mouse_take(int32_t *dx, int32_t *dy) {
 void ikb_cursor_update(void) { cursor_update(gfx_window_handle()); }
 
 void ikb_menu_closed(void) { cur_rel_update(rel_menu_closed); }
+
+void ikb_intent_mouse_take(int32_t *dx, int32_t *dy) {
+    *dx = InterlockedExchange(&intent_dx, 0); *dy = InterlockedExchange(&intent_dy, 0);
+}
+
+int ikb_glyph_key(int key) {
+    // The right Shift and Ctrl show the same cap as the left ones (one Shift tile, one Ctrl tile).
+    if (key == KEY_RSHIFT) return KEY_LSHIFT;
+    if (key == KEY_RCTRL) return KEY_LCTRL;
+    // Keys whose cap does not change with the layout keep their identity: they have no letter or digit label to look up.
+    if (key == KEY_MOUSE_L || key == KEY_MOUSE_R || key == KEY_SPACE || key == KEY_TAB || key == KEY_LSHIFT || key == KEY_LCTRL ||
+        key == KEY_UP || key == KEY_DOWN || key == KEY_LEFT || key == KEY_RIGHT) return key;
+    UINT label = MapVirtualKeyW((UINT)key_vk(key), MAPVK_VK_TO_CHAR);
+    if (label >= 'A' && label <= 'Z') return KEY_A + (int)(label - 'A');
+    if (label >= '0' && label <= '9') return KEY_0 + (int)(label - '0');
+    return KEY_NONE;
+}
+
+int ikb_intent_down(int key) { return ikb_down(key); }

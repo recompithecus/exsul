@@ -32,7 +32,18 @@ void plat_thread_detach(PlatThread *t);   // frees t; the thread runs on
 // Returns the previous mask, 0 on failure.
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask);
 uint32_t plat_cpu_count(void);            // logical processors
+// On a CPU with cores of more than one kind (Intel P- and E-cores), asks the OS to run the calling thread on the fastest
+// kind: a preference the scheduler may break when those cores are busy, not a pin. Returns how many logical processors
+// the thread now prefers, 0 when the CPU has one kind of core or the OS has no such preference (Linux: its scheduler
+// already places busy threads on the fast cores of a hybrid CPU).
+uint32_t plat_thread_prefer_fast_cores(void);
+// The process asks to run at full speed: Windows' power throttling (EcoQoS, which slows a process whose window is
+// hidden or in the background, and ignores its 1 ms timer request while the window is hidden) is turned off for it.
+// Nothing on Linux.
+void plat_power_full_speed(void);
 uint64_t plat_thread_cpu_ns(uint32_t tid);  // CPU time of the thread with id tid (plat_thread_id) so far; 0 unknown
+uint64_t plat_thread_busy_ns(uint32_t tid); // the same, exact enough for one frame (Windows: cycle count; Linux: the
+                                            // thread's CPU clock); 0 unknown. One caller thread (no lock)
 // The logical processors the process may use (bit n = processor n, the first 64), into *all, and the lowest of each
 // physical core among them into *first; returns the number of physical cores, 0 when unknown.
 int plat_cpu_cores(uint64_t *all, uint64_t *first);
@@ -199,18 +210,43 @@ void plat_mem_fault_hook(int (*fn)(uint64_t addr));
 // Starts this program again with the same arguments and ends this process with the new one's exit code (Windows), or
 // replaces this process with it (Linux). Environment changes made before the call are passed on.
 _Noreturn void plat_reexec(void);
+// Starts another copy of this program (this executable's own path, the same arguments) and returns at once, this
+// process going on; 1 when it started. The copy gets this process's environment with set ("NAME=value", or NULL)
+// added and the names in drop (NULL-terminated, or NULL) removed, built for the copy alone: this process's own
+// environment isn't changed, so threads reading it meanwhile see nothing move. It inherits no handles or descriptors.
+// For a restart: the copy waits for this process to end (plat_wait_process_exit) before it does anything.
+int plat_start_copy(const char *set, const char *const *drop);
+// Waits up to ms for process pid to end; 1 when it has (or there is no such process), 0 when it still runs.
+int plat_wait_process_exit(uint32_t pid, uint32_t ms);
 
-// A crash in this executable's own code (an access violation, an illegal instruction, a division by zero, a stack
-// overflow) goes to fn, which reports it and must end the process. Faults in other modules (drivers) are left to the
-// OS. The write-fault hook above runs first.
+// A crash goes to fn, which reports it and must end the process. The write-fault hook above runs first.
+// - A fault in this executable's own code (an access violation, an illegal instruction, a division by zero, a stack
+//   overflow) is reported as it happens, with the return addresses on the faulting thread's stack (but for a stack
+//   overflow, which leaves no room to walk it).
+// - A fault in another module (a GPU driver, a system library) is reported only when nothing handles it: on Windows
+//   from the unhandled-exception filter, so drivers that raise and catch their own exceptions never reach fn. For a
+//   C++ exception thrown by MSVC-built code (a driver) the report names its type and, for a std::exception, what().
+// - abort() (a failed assert, std::terminate) and, on Windows, an invalid parameter to a C runtime function go there
+//   too, with the frames of the caller: the C runtime would end the process for both with no exception.
 typedef struct {
     const char *what;          // "access violation", "illegal instruction", ...
     uint32_t code;             // the Windows exception code or the signal number
-    uintptr_t rip, offset;     // the faulting instruction, and its offset in the executable
+    uintptr_t rip, offset;     // the faulting instruction, and its offset in its module
     int access;                // the data access that faulted: 0 read, 1 write, 8 execute; -1 when not an access
     uint64_t addr;             // its address when access >= 0
+    int nframes;               // return addresses, innermost first (for abort, rip is frames[0])
+    uintptr_t frames[32];
+    const char *frame_module[32];   // the module of each frame: NULL for this executable, "" for none
+    uintptr_t frame_offset[32];     // each frame's offset in its module
+    int frames_left_out;       // frames in other modules past the limit the walk keeps, so this executable's still fit
+    const char *module;        // the module holding rip: NULL for this executable, "" for none (a jump to address 0)
+    const char *cxx_type;      // a C++ exception from MSVC-built code: the thrown type's decorated name (.?AV...@@)
+    const char *cxx_what;      // and what() when the type derives from std::exception; NULL when unknown
 } PlatCrash;
 void plat_crash_hook(void (*fn)(const PlatCrash *c));
+// The return addresses of the calling thread, innermost first, past its skip innermost frames (this function's own
+// frame is never counted); their count. For rt_fatal's report.
+int plat_backtrace(uintptr_t *frames, int max, int skip);
 int plat_mem_read(uint64_t addr, void *out, size_t n);    // copies n bytes, 0 instead of faulting on unmapped memory
 int plat_mem_readable(uint64_t addr, uint64_t n);         // every page of [addr, addr + n) can be read; no fault
 void *plat_aligned_alloc(size_t size, size_t align);      // free with plat_aligned_free; NULL on failure
@@ -263,6 +299,15 @@ static inline int64_t plat_ftell64(FILE *f) { return (int64_t)ftello(f); }
 void plat_file_delete(const char *path);
 int plat_file_truncate(const char *path, uint64_t size);  // 1 on success
 int64_t plat_file_size(const char *path);                 // bytes of a file, -1 when missing or unreadable
+// Size and last-write time (nanoseconds since an arbitrary epoch, comparable only with itself) of a file; 0 when
+// missing or unreadable.
+int plat_file_stat(const char *path, int64_t *size, int64_t *mtime_ns);
+// What copy tools can't carry over from another file: id[0] its change time (metadata or contents; Windows ChangeTime,
+// Linux st_ctime), id[1] and id[2] the file's identity on its volume (Windows FileId, Linux st_ino), id[3] the volume
+// (Windows serial number, Linux st_dev). 0 when the file can't be read or isn't on a file system known to keep both
+// (Windows: NTFS and ReFS; Linux: ext4, btrfs, xfs, f2fs, zfs, bcachefs, tmpfs, overlayfs; not FAT, exFAT or network
+// shares): then nothing short of reading the file says whether it changed.
+int plat_file_identity(const char *path, uint64_t id[4]);
 int plat_file_set_readonly(const char *path, int on);     // sets or clears the read-only attribute; 1 on success
 // A file that only grows and other processes may read meanwhile: each write lands whole at its end, from any thread,
 // and reaches the file even if the process dies right after (no user-space buffer, no flush to the disk).
@@ -340,6 +385,16 @@ const char *plat_ui_language(void);
 // The user's regional format (locale) as a BCP-47 tag; "" when the system gives none. Valid for the process.
 const char *plat_user_locale(void);
 uint32_t plat_thread_id(void);                            // id of the calling thread, for unique file names
+// Who and where the player is, for the bug report's masking (pii_mask.c): UTF-8, "" when unknown. user: the login
+// name; full_name: the account's display name; computer and host: the NetBIOS and DNS names of the machine; home: the
+// home folder; home_short: its 8.3 form (Windows; "" when it has none or it equals home).
+typedef struct {
+    char user[256], full_name[256], computer[256], host[256], home[PLAT_PATH_MAX], home_short[PLAT_PATH_MAX];
+} PlatIdentity;
+void plat_identity(PlatIdentity *out);
+// The lowercase of a Unicode code point by the OS's invariant rules (not the C locale's ASCII-only tolower); cp itself
+// when it has none.
+uint32_t plat_char_lower(uint32_t cp);
 // A system font file with the glyphs of a catalog language ("ja", "ko", "zh-Hans", "zh-Hant"): the menu shows each
 // language's name in its own script. Copies the UTF-8 path into out; 0 when the system has none.
 int plat_font_path(const char *lang, char *out, size_t cap);
@@ -367,14 +422,24 @@ void plat_load_close(PlatLoad *l);
 // Since the previous call on l (the first call gives -1): CPU use of the machine and of this process, percent of all
 // logical processors, and the hottest ACPI thermal zone in degrees Celsius.
 void plat_cpu_load(PlatLoad *l, float *total_pct, float *proc_pct, float *temp_c);
-// Since the previous call on l: the busiest GPU engine type in percent (as Task Manager shows it), and the adapter's
-// dedicated memory in use in MB. Any GPU vendor.
-void plat_gpu_load(PlatLoad *l, float *load_pct, float *vram_used_mb);
+// Since the previous call on l: the busiest GPU engine type in percent (as Task Manager shows it: every process's use,
+// the desktop compositor's included), the same for this process's use alone (-1 where the system gives no share per
+// process), and the adapter's dedicated memory in use in MB. Any GPU vendor.
+void plat_gpu_load(PlatLoad *l, float *load_pct, float *game_pct, float *vram_used_mb);
 // Physical memory in MB: in use and installed on the machine, and this process's working set.
 void plat_mem_info(float *used_mb, float *total_mb, float *proc_mb);
 // This process's memory in bytes: resident (the working set) and private (Windows: committed private bytes; Linux: the
 // resident anonymous pages). 0 when unknown.
 void plat_process_memory(uint64_t *resident, uint64_t *private_bytes);
+
+// ---- a local channel to another program on this computer: a named pipe on Windows (\\.\pipe\<name>), a Unix
+// socket path elsewhere, as the other program names it. Byte stream, one connection, used from one thread: reads never
+// block (a Windows pipe handle without overlapped I/O cannot read and write at once, so nothing waits in a read).
+typedef struct PlatIpc PlatIpc;
+PlatIpc *plat_ipc_connect(const char *name);                 // NULL when nobody listens there (or it stays busy)
+int plat_ipc_write(PlatIpc *c, const void *buf, size_t n);   // 1 when all of it went, 0 when the channel closed
+int64_t plat_ipc_read(PlatIpc *c, void *buf, size_t cap);    // what is there now: bytes read, 0 none, -1 closed
+void plat_ipc_close(PlatIpc *c);
 
 // ---- child processes: a program with stdin and stdout piped to us (stderr discarded), no console window.
 typedef struct PlatChild PlatChild;
@@ -382,5 +447,7 @@ typedef struct PlatChild PlatChild;
 // Children start one at a time so none inherits another pipe ends.
 PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err);
 void plat_child_stop(PlatChild *c);                       // kills the child and frees c
+void plat_child_lower(PlatChild *c);                      // Linux: nice 4 for good (background work); Windows: nothing
+int plat_child_lowers(void);                              // 1 when plat_child_lower changes anything (Linux), else 0
 int plat_child_write(PlatChild *c, const void *data, size_t n);   // 1 when all n bytes were written
 long plat_child_read(PlatChild *c, void *buf, size_t cap);        // bytes read (at least 1); 0 or negative: pipe broke

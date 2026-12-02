@@ -28,6 +28,13 @@ site xcx60 main 13a9af4 1e210800 @page:x8 bd404900
 site xcx60 main a1f05c 1e27d001 @page:x9 bd404521
 # A 1/30 s time constant (0x3d088889, 1.0.1 +0x569c0; the mod's 1/60): 1 / limit, the page's +0x40.
 site xcx60 main 56d40 72a7a108 @page:x8 b9404108
+# The UI's frame step (#107): the frame-rate pick above stores the rate and 1 / rate at +0x78 and +0x7c of the UI
+# root (main+0xa1f044, reached from the menu manager's setup, not each frame), and its per-frame update (main+0xa1f2f0)
+# keeps +0x80 = +0x7c * the speed at +0x94, the step its windows advance by each frame. With the rate fixed at the
+# boot value, windows opened at half speed in 30 fps cutscenes (Accept Mission, dialogue choices) and would run fast
+# above the boot rate. Each frame the update sets +0x7c to the page's +0x78 (1 / the frame rate shown) and +0x80 to
+# that times +0x94, as on the console, where the rate and the frame rate are both 30. x8 is not read again here.
+site xcx60 main a1f37c f9402e60 @page:x8 bd407900 bd007e60 bd409661 1e210800 bd008260 f9402e60
 
 # The game's frame update (main+0x1e287c, a virtual reached through main+0x1e2b44) passes its step, one per frame, on
 # to the field, battle and event updates. Most turn it into time themselves; three count it as 30 fps frames, so above
@@ -36,6 +43,21 @@ site xcx60 main 56d40 72a7a108 @page:x8 b9404108
 site xcx60 main 1e28e0 1e204100 @page:x9 bd404d20 1e200900
 site xcx60 main 1e291c 1e204100 @page:x9 bd404d20 1e200900
 site xcx60 main eb408 1e204100 @page:x9 bd404d20 1e200900
+
+# Cutscene choices (issue #233): the event clock's frame (+0x14 of the object at [main+0x26d4d48]) advances by the
+# event step, 30 fps frames (30 * the frame time, main+0xeb408), so unless that step is exact in binary (1, 1/2, 1/4:
+# frame times of 1/30, 1/60, 1/120 s) the frame picks up fractions (the measured frame time, a limit of 90 or 144) and
+# a script wait (evt.wait, main+0x3e1710, done once the frame reaches its target) ends a little past its target, say
+# at 90.07. The next line's end (the frame then + its length, main+0x2e5f10) carries the fraction; when the line
+# finishes early the text asks the clock to run on to that end (main+0x2dcf9c: +0x28, flag 0x10). The update
+# (main+0x2dca18) caps the frame at the current wait's target (+0x2c) while the run-on target lies past it and sets
+# flag 0x10 again; scripts put the next wait exactly at the line's end (120), so the flag stayed set through that wait,
+# and a choice right after it (evt_sel.play, main+0x3e9f30) skips itself while the flag is set: the talk ended with no
+# pick. On the console the frame moves in whole steps and the run-on target equals the wait's. Here the update sets the
+# flag again only when the run-on target is a whole frame or more past the wait; a target less than a frame past it
+# counts as reached (the frame is still capped at the wait, so the clock never moves back). Replaces `orr w8, w9, #0x10`
+# (w8 already holds the flags without 0x10, s1 the wait's target); x10, s2 and s3 are free until the function returns.
+site xcx60 main 2dccec 321c0128 bd402a63 1e2e1002 1e222822 7e22e463 1e26006a 121c014a 2a0a0108
 
 # The Soul Challenge ring (the timing prompt in battle): its update (around main+0x5c626c) takes a fixed amount per
 # frame, +0x120 of the prompt, off the time left at +0x11c, so above 30 fps the ring shrank fast. The amount is
@@ -93,6 +115,18 @@ site xcx60 main 927e50 1e201840 1e210840
 site xcx60 main a1116c bd489501 bd489501 @page:x11 bd404d65 1e250821
 site xcx60 main a11180 bd489501 bd489501 @page:x11 bd404d65 1e250821
 site xcx60 main a1126c bd489500 bd489500 @page:x8 bd404d02 1e220800
+
+# The EXP gauges after a battle (issue #123): the party HUD's gauge update (main+0x8a2960) fills each gauge (level,
+# class) in its state 2 by adding a rate of 100% of the bar per second times the frame time to its progress at +0x8b4
+# of the gauge entry (main+0x8a2b14), turns progress * the EXP of the current rank into whole EXP, rounded to nearest,
+# carries a rank-up (main+0x25d2f0 for the class), and while short of the target stores progress = EXP / the rank's EXP
+# (main+0x8a2dbc). That rounds each frame's gain away when it is under half an EXP: with the 15 Class EXP of Drifter
+# rank 1 a frame adds 0.5 EXP at 30 fps, 0.25 at 60 and 0.17 at 90, so above 30 fps the Class EXP bar stopped short of
+# its target and stayed on screen. The stored progress keeps its unrounded value when that value still rounds to the
+# new EXP (|progress * EXP of the rank - EXP| <= 0.5, which fails after a rank-up, where EXP / the rank's EXP is kept),
+# so the bar fills at its rate at any frame rate. Branchless (fabd, fcmge, bit): no flags are written. s0 is the stored
+# value, s1 the rank's EXP, w8 the new EXP; s2..s4 are free until the call at main+0x8a2dc4.
+site xcx60 main 8a2dbc 1e211800 1e211800 bd48b6a2 1e210843 1e220104 7ea4d463 1e2c1004 7e23e483 2ea31c40
 
 # The mod's getter that returns false on Switch (1.0.1 +0x13eb280): true. Off: in 2.0.0 it crashes the title screen's
 # rendering (main+0x9530b0 reads through a bad pointer).
@@ -184,3 +218,267 @@ site uifit main a3ce48 1e282000 @page:x17 bd40763f 1e3f2000
 set viewsize XCX_VIEW_SIZE 0
 site viewsize main 972f84 b941a2a9 b941a2a9 511e012b 5ac0116b 53057d6b b943ca6c 4b09018c 1b0b7d8c 0b0c0129
 site viewsize main 972f8c 910692aa 910692aa b940014b 5110e16b 5ac0116b 53057d6b 910f326c cb0a018c 9b0b7d8c 8b0c014a
+
+# Events count their time in 30 fps frames: each update adds a constant 1.0 where a step belongs, so above 30 fps
+# (Mixed or no cutscene limit) event cameras and actors ran fast and then jumped to the timeline's keyframes, and
+# subtitles and voice lines ended early (#106). Each site takes the patch page's +0x4c (30 / frame rate) instead:
+# the event manager's update and late update hand 1.0 to every actor and to the camera system (main+0x2d0010,
+# main+0x2cfc40); the camera system forces 1.0 while an event runs (main+0x2aadc8); the event clock adds its rate,
+# 1.0 frame, per update (main+0x2dca18, read at +0x3c); a message's remaining time and a voice's start delay count
+# down by 1.0 (main+0x2e5d20, main+0x304dd0). An event's move interpolator (a virtual update, main+0x2b2b54, whose
+# result goes to the moved object's vtable +0x140) steps its time by the step it is handed, or by 1.0 when a global
+# flag byte has any of its low 3 bits set, as it has in events: the NLA elevator's lift finished its run within a second
+# above 30 fps while the camera kept riding it (#106); its 1.0 is the step as well (main+0x2b2b84). x9 is free at each;
+# at main+0x2dcb14 s4 is too.
+site xcx60 main 2d00b4 1e2e1008 @page:x9 bd404d28
+site xcx60 main 2d00f0 1e2e1000 @page:x9 bd404d20
+site xcx60 main 2cfcac 1e2e1008 @page:x9 bd404d28
+site xcx60 main 2cfcf0 1e2e1000 @page:x9 bd404d20
+site xcx60 main 2cfd60 1e2e1008 @page:x9 bd404d28
+site xcx60 main 2aae10 1e2e1000 @page:x9 bd404d20
+site xcx60 main 2b2b84 1e2e1000 @page:x9 bd404d20
+site xcx60 main 2dcb14 2d478e62 @page:x9 2d478e62 bd404d24 1e240842
+site xcx60 main 2e5d58 1e3e1001 @page:x9 bd404d21 1e214021
+site xcx60 main 304dd0 1e3e1001 @page:x9 bd404d21 1e214021
+# Event actors also use the step they are handed as their animations' play speed: main+0x2e9d0 sets each animation
+# slot's rate to its base rate times that value (through main+0x3f620). The animations already advance by the real
+# frame time, so with the step above at 30 / frame rate they played at half speed at 60 and a quarter at 120; in the
+# first NLA scene the camera then lost the Skell it rides with in the close-up (#106). The same function also adds the
+# step to each slot's crossfade time (+0x1c of the slot, compared with the fade length at +0x18 in 30 fps frames), and
+# that sum needs the step as it is. So only the speed handed to the rate setter (main+0x2ea58) is divided by the patch
+# page's +0x4c, which leaves a speed the event sets itself. x9 is free there: the next read of x9 follows its reload at
+# main+0x2eaf0.
+site xcx60 main 2ea58 1e204100 @page:x9 bd404d20 1e201900
+# One more 1.0 where an event step belongs (#264, #265): while an event runs (the global flag byte's low 3 bits, as at
+# main+0x2b2b84), an actor list update (main+0x2cbb60, reached from the event manager's late update) hands each actor
+# two steps, the frame step it got and an event step of 1.0 per update (or the clock's skipped frames + 1.0). Actors
+# pass the event step on to the animation update above, so with the divide there their animations ran at 1 / (30 /
+# frame rate) times their speed: the Skell walking past the party after the barracks in Chapter 1 crossed the shot
+# about 4 times as fast at 120 fps and left it early. The 1.0 is the patch page's +0x4c (30 / frame rate); the skipped
+# frames are already 30 fps frames. x9 is not used in the function.
+site xcx60 main 2cbba8 1e2e1001 @page:x9 bd404d21
+# The event scripts' frame wait (#106): the script builtin frame(n) (main+0x3f4a40) keeps n 30 fps frames as n * 4096
+# in its slot and takes 4096 off per update (main+0x3f4a8c), resuming the script when the count runs out. Scripts time
+# overlays and steps of a scene with it (openChapterTitle, frame(n), closeChapterTitle), so above 30 fps the Chapter
+# title closed after a fraction of its time. Each update takes 4096 times the patch page's +0x4c (30 / frame rate),
+# rounded, instead; the last instruction still sets the flags the branch after it reads. x9, s0 and s1 are free: a
+# call or a return follows.
+site xcx60 main 3f4a8c 71400508 @page:x9 bd404d20 52a8b009 1e270121 1e210800 1e240009 6b090108
+# The event curves' sampler (#106: the camera and actors judder above 30 fps): main+0x3f4d90 reads a track at time t
+# (event frames) between its keys at floor(t) and ceil(t). The plain path blends by t - floor(t); the packed path
+# (main+0x3f4fc8) takes trunc(t) - floor(t) instead, which is 0 for any t >= 0 (t is clamped there), so it returns the
+# floor key. At 30 fps the event clock only holds whole frames and nothing shows; above it the event camera, and what
+# follows it, held each 30 fps key for several frames and then jumped (Doug's Skell flight). The blend takes
+# t - floor(t) (s9 - s8), as the plain path does; s1 is written there and only read by the fmadd after it.
+# Keys more than 90 apart are not blended (#106: one-frame flashes in cutscenes above 30 fps): the camera's rotation
+# channels are Euler angles in degrees (main+0x3f5144 scales them by pi/180), and the data steps across +-180 (roll
+# -179.97 then 180.03 in the transport ship scene) or between equivalent triples, or cuts within a track. Blended, the
+# frame between two such keys showed the camera turned up to 180 degrees (upside down for one frame, then the motion
+# blur smear of turning back). Holding the earlier key there is what 30 fps shows; no real motion turns 90 degrees or
+# moves 90 units in one 30 fps frame. The blend fraction is cleared (bic with the compare mask) when |v1 - v0| > 90.0;
+# s0 holds v1 - v0 here. x9, s2 and s3 are free: x9 is set again before its next read, s2 and s3 are not read again.
+site xcx60 main 3f4fd4 1e283821 1e283921 52a85689 1e270123 1e20c002 7ea3e442 0e621c21
+# The same for the plain path (main+0x3f4f80), which already blended by t - floor(t): after s1 = v1 - v0 the fraction
+# in s2 is cleared when |s1| > 90.0. x9 is set again at main+0x3f4fe0 before any read; s3 and s4 are not read again.
+site xcx60 main 3f4f88 1e203821 1e203821 52a85689 1e270123 1e20c024 7ea3e484 0e641c42
+# The eye blink (#106: faces blinked four times as often at 120 fps, and each blink was shorter). A blink controller is a
+# state machine of per-update callbacks: main+0x2b95ec sets the open-eye wait at +0x28 to rand(60) + 60, main+0x2b9658
+# takes 1 off it per update and at 0 closes the eyes (main+0x2b91c0) and sets +0x28 to the closed hold +0x2c + 1 (4 /
+# the blink speed, set by main+0x2b9548), and main+0x2b96b8 takes 1 off that and opens them. Both counts are 30 fps
+# frames. Each is divided by the patch page's +0x4c (30 / frame rate), rounded, where it is stored, so a wait lasts 2 to
+# 4 s and a blink its console length at any frame rate. x8 is written by the original at the first site, x10 is unused
+# in the rest of main+0x2b9658's function, and s0-s1 are free at both: the functions return without reading them.
+site xcx60 main 2b9608 1100f008 @page:x8 bd404d01 1100f008 1e220100 1e211800 1e200008
+site xcx60 main 2b969c 11000508 @page:x10 bd404d41 11000508 1e220100 1e211800 1e200008
+# Model dynamics (#262: weapons on the back, and other swinging parts, bounced fast above 30 fps). The dynamics solver
+# main+0x26e280 advances a model's swinging parts by the time it is handed in s0. Two callers hand it a 30 fps frame:
+# an actor component's update (main+0x1afb68, from the virtual main+0x18da60) passes its step, one per frame, times
+# 1/30 s (main+0x1affb4), and a model's update (main+0x114ff4) steps each of its up to ten dynamics by a fixed 1/30 s
+# whenever its step is not 0 (main+0x1155f8). Each 1/30 is the patch page's +0x78 instead, 1 / the frame rate shown
+# (1/30 s in a 30 fps cutscene, where +0x40 is 1/60 s with two vsyncs a frame). x8 only builds the constant at each.
+site xcx60 main 1affb8 72a7a108 @page:x8 b9407908
+site xcx60 main 115600 72a7a108 @page:x8 b9407908
+site xcx60 main 11562c 72a7a108 @page:x8 b9407908
+site xcx60 main 115658 72a7a108 @page:x8 b9407908
+site xcx60 main 115684 72a7a108 @page:x8 b9407908
+site xcx60 main 1156b0 72a7a108 @page:x8 b9407908
+site xcx60 main 1156dc 72a7a108 @page:x8 b9407908
+site xcx60 main 115708 72a7a108 @page:x8 b9407908
+site xcx60 main 115734 72a7a108 @page:x8 b9407908
+site xcx60 main 115760 72a7a108 @page:x8 b9407908
+site xcx60 main 115790 72a7a108 @page:x8 b9407908
+# Menu value tweens (#263: the AM Terminal's level bar filled almost at once above 30 fps). Menus animate a gauge or a
+# number with a small record {value, from, to, time, duration, running}: each update adds a fixed 1/30 s to the time,
+# eases time / duration and stores from + (to - from) * eased as the value, then stops at the duration (main+0x8d1fb4
+# feeds the result to the gauge setter main+0x9152c4). The menus inline it in eleven places, so the bars filled 4 times
+# as fast at 120 fps. Each 1/30 is the patch page's +0x78 instead, 1 / the frame rate shown, the step the UI root takes
+# (#107). x8 only builds the constant at each.
+site xcx60 main 619bac 72a7a108 @page:x8 b9407908
+site xcx60 main 68f90c 72a7a108 @page:x8 b9407908
+site xcx60 main 7149c0 72a7a108 @page:x8 b9407908
+site xcx60 main 741f00 72a7a108 @page:x8 b9407908
+site xcx60 main 7bf9d4 72a7a108 @page:x8 b9407908
+site xcx60 main 7e28c4 72a7a108 @page:x8 b9407908
+site xcx60 main 89c72c 72a7a108 @page:x8 b9407908
+site xcx60 main 89c778 72a7a108 @page:x8 b9407908
+site xcx60 main 8c439c 72a7a108 @page:x8 b9407908
+site xcx60 main 8d1fb8 72a7a108 @page:x8 b9407908
+site xcx60 main 8f4538 72a7a108 @page:x8 b9407908
+# The AM Terminal's level bar (#263): Manage AMs (main+0x6cbc88, called once per update while it runs) moves an amount
+# into a manufacturer by a fixed share per update: on an investment main+0x6cee60 stores the amount at +0x174 and a
+# twentieth of it at +0x178, so the bar filled in 20 updates, two thirds of a second at 30 fps and an eighth at 165.
+# In state 4 (+0xf8) each update invests a whole number of Miranium, min(+0x178, what is left), through the game's own
+# calls; a fraction of that step would round to 0 and never finish. So that state runs once per 30 fps frame: each
+# update adds the patch page's +0x4c (30 / frame rate) to an accumulator at page +0x200, and when it holds less than
+# 1 the update returns "not done" (main+0x6cbe94) without a step; otherwise it takes the whole part off and steps.
+# In state 5 the step is a float added to the bar (+0x164), so it is the step times +0x4c. x9 and x10 are free in
+# the function, s1 to s3 are written before their next read.
+site xcx60 main 6cbcbc bd417a60 @page:x9 bd404d21 bd420122 1e212842 1e38004a 1e220143 1e233842 bd020122 bd417a60 34000eca
+site xcx60 main 6cbe30 bd417a60 bd417a60 @page:x9 bd404d21 1e210800
+
+# The HUD's text windows (#116: the yellow tips at the lower left, among others): opening one (main+0x5d870c,
+# main+0x5d8ebc, main+0x5d966c) stores its data row's DispTime column, a count of 30 fps frames, at +0x2a of the window,
+# and each update (main+0x5d88c8, main+0x5d9078, main+0x5d9828) takes 1 off it and closes the window at 0. Above 30 fps
+# the window closed early, less than a second at 150 fps. The count is divided by the patch page's +0x4c (30 / frame
+# rate) where it is stored, so it lasts DispTime / 30 s at any frame rate. x9, w0 and s0-s1 are free: x0 is reloaded and
+# a call follows at each.
+site xcx60 main 5d87a8 79005680 @page:x9 1e230000 bd404d21 1e211800 1e250000 79005680
+site xcx60 main 5d8f58 79005680 @page:x9 1e230000 bd404d21 1e211800 1e250000 79005680
+site xcx60 main 5d9708 79005680 @page:x9 1e230000 bd404d21 1e211800 1e250000 79005680
+# The field's enemy talk box (#116: "Tyrant Info" and the other lines enemies call out, at the lower left): the talk
+# manager's update (main+0x7fc330) opens the box, sets its hold to 300 frames at +0x80 (main+0x7fc8d0) and takes 1 off it
+# each update (main+0x7fc6dc), closing the box when it runs out. That is 10 s at the console's 30 fps but 5 s at 60 and
+# 2.5 s at 120. The 300 is divided by the patch page's +0x4c (30 / frame rate) instead, so the box holds 10 s at any
+# frame rate. x9 is set here anyway and s0-s1 are free: calls come just before and the function returns after.
+site xcx60 main 7fc8d0 52802589 @page:x9 bd404d21 52802589 1e230120 1e211800 1e250009
+# Skell fuel (#221): the Skell's fuel update (main+0x1a0cc4, run once per frame from main+0x1946a8) works out a change
+# per frame with no frame time in it: the recovery (the Skell's parameter 1, or 4, times its percent bonuses), less
+# the consumption (parameter 3, times a global factor in state 6), plus a bonus per second / 30, and adds it to the
+# fuel at +0x3cf0 of the Skell (main+0x1a0f9c), clamped to 0 and the maximum (stored by main+0x1a10c0). Fuel drained
+# and refilled twice as fast at 60 fps and 4 times as fast at 120. The change is scaled by the patch page's +0x4c
+# (30 / frame rate) before it is added. x9 is not read again in the function and s1 is written before its next read.
+site xcx60 main 1a0f9c 1e20294c @page:x9 bd404d21 1e210800 1e20294c
+# The Skell manager's timers (#221): its update (main+0x138a50) steps them by 1 / (60 / the game's frame interval in
+# vsyncs) per frame, 1/60 s with our one vsync a frame. main+0x1382f0 adds that to three timers per Skell, which act
+# after whole seconds (+0xa50, +0xa54, +0xa58 of its parameters; the last fills a Skell's fuel to the maximum), and the
+# update adds it to its clock at +0x208. Right only at 60 fps: half speed at 30, twice as fast at 120. The step is the
+# patch page's +0x40 (the measured frame time) times the interval (60 / s0) instead, as the menus' frame step (#63):
+# 2/60 s in 30 fps cutscenes, as on the console. x9 is unused in the function and s1 is not read again.
+site xcx60 main 138a90 1e201828 @page:x9 bd404128 52a84e09 1e270121 1e210908 1e201908
+
+# Grass distance (runtime/grass.c, XCX_GRASS_DISTANCE). runtime/grass.c writes three floats to the patch page: +0x100
+# the scale, +0x104 the fine window (30 m x scale) and +0x108 the minimum range (30 m x scale).
+# - The cell loading range: main+0x9972c0 walks the layer table (12-byte entries, +8 the range) and loads, per layer,
+#   the grass cells within +-range of the camera (main+0x9953a0 or main+0x996150). Both range loads multiply by the
+#   scale and then raise the result to the minimum (fmaxnm), so the short fill-in layer (10 m in Primordia) reaches
+#   past the 30 m that the scale alone gives it. x3 and s1 are written again before they are read.
+# - The fine window: main+0x996150 (10 m cells: levels 6 and up with a range of 40 or more) loads its finest cells
+#   within a fixed 30 m of the camera (s10 = 30 at 0x996288, range - 30 at 0x9962bc, 30 again at 0x9966e8) and
+#   rebuilds them as the camera moves, which shows as a second, denser layer popping in at 30 m. These sites read the
+#   window from the page instead. x9 is written again right after both loads; 0x9962bc subtracts s10, which holds
+#   the window there, in place of adding the -30 in s0.
+# - The rings of the instance builders main+0x998688 and main+0x99a4c0: a per-type distance R (ldr s0/s1, [x9/x8,
+#   #8]) gives 1.7 R, 2.5 R and 3.3 R. x9 and s1 (first) and x8 and s0 (second) are written again before they are read.
+set grass XCX_GRASS_PATCH 0
+site grass main 997434 bd400900 bd400900 @page:x3 bd410061 1e210800 bd410861 1e216800
+site grass main 9976ac bd400900 bd400900 @page:x3 bd410061 1e210800 bd410861 1e216800
+site grass main 996288 1e27d00a @page:x9 bd41052a
+site grass main 9962bc 1e202828 1e2a3828
+site grass main 9966e8 1e27d000 @page:x9 bd410520
+site grass main 999bec bd400920 bd400920 @page:x9 bd410121 1e210800
+site grass main 99aa00 bd400901 bd400901 @page:x8 bd410100 1e200821
+
+# Grass rescan (runtime/grass.c switches it on only from a Grass distance change until the next grass update;
+# XCX_GRASS_RESCAN=0 never, read at start): the live grass update main+0x9fd830 stores its grass object (x20) at
+# page+0x110 just before it calls the cell loader, so runtime/grass.c can make every layer rescan after a setting change
+# (see there). w1 is loaded right after, as the game does.
+set grassrescan XCX_GRASS_RESCAN 1
+site grassrescan main 9fd908 395b8aa1 @page:x1 f9008834 395b8aa1
+
+# Grass cell memory (always on; XCX_GRASS_POOL=0 restores the game's size, read at start): the grass system's init
+# (main+0x9badc0) makes one allocation of 0x1e7070 bytes: +0x5200 the cell heap of 0x1c0000 bytes (main+0x9bb130
+# allocates from it, first fit, null when full), +0x1c5200 a 0x20000 bump arena (+0x3c68), +0x1e5200 a scratch area
+# (+0x3c70), +0x1e7000 the list headers ([x19+0x18], [x19+0x20]). The cells of 3x grass distance do not fit: these
+# sites give the cell heap 4 MiB more (0x5c0000) and move everything after it by the same amount.
+set grasspool XCX_GRASS_POOL 1
+site grasspool main 9badd0 72a003c1 72a00bc1
+site grasspool main 9bae18 91479d00 91579d00
+site grasspool main 9bae20 91471509 91571509
+site grasspool main 9bae30 91479509 91579509
+site grasspool main 9bae44 91479d08 91579d08
+site grasspool main 9bae70 52a00389 52a00b89
+
+# Crowd distance (runtime/crowd.c, XCX_CROWD_DISTANCE): the crowd people (the walkers of NLA and the other "mob"
+# groups, FLD_MobList<map>) spawn while the player is within a group's gene_dist (25 m in NLA) and fade out past its
+# del_dist_pc (also 25 m). The group readers (main+0x397cb0 and main+0x398494) store both, plus a developer offset,
+# as halfwords at +0x114 and +0x118 of the group. Each update, the spawn check (main+0x3982d8) and the fade check
+# (main+0x39773c) load the halfword, skip on 0 (no limit), convert it (ucvtf s0, w8) and compare it with the player's
+# distance at +0x190 (ldr s1, then fcmp). These sites, at that ldr, first multiply s0 by the float at page +0x120, so
+# a change applies to every group at its next check, the ones made before it included. x8 holds the halfword, which is
+# dead once converted: both checks' targets load x8 again or call first; s0 is not read after the fcmp.
+set crowd XCX_CROWD_PATCH 0
+site crowd main 3982e4 bd419261 @page:x8 bd412101 1e210800 bd419261
+site crowd main 397748 bd419261 @page:x8 bd412101 1e210800 bd419261
+
+# Voice language (runtime/voice_lang.c, XCX_VOICE_LANG, #58). The game keeps its voice choice as bit 1 of an option
+# word in the game data object (+0xa9f84) and hands it to the sound manager's setter (main+0x252c0, 1 Japanese,
+# 2 English) in three places. Making its options, at boot and again on starting a New Game (main+0x3473f0), it takes
+# the bit from the text language (main+0x4850: Japanese for the indices in 0x18841) and calls the setter at once, so a
+# New Game played in the voices of the text language whatever the setting. Applying its options (main+0xdefac and
+# main+0xdf014, as on loading a save) it loads the word and passes its bit. Each set makes the first give text language
+# 0 (Japanese) or 1 (American English) and the two loads give the chosen bit, so all three pick the setting's language;
+# the lip sync reads it back from the sound manager.
+set voicejp XCX_VOICE_JP_PATCH 0
+set voiceen XCX_VOICE_EN_PATCH 0
+site voicejp main deff0 b9400009 52800049
+site voicejp main df058 b9400009 52800049
+site voiceen main deff0 b9400009 52800009
+site voiceen main df058 b9400009 52800009
+site voicejp main 3478bc 97f2f3e5 52800000
+site voiceen main 3478bc 97f2f3e5 52800020
+
+# Issues #59, #75 and #172: a crash reading address 0x4 in main+0xa31e20, in the first update of a UI layout pane soon
+# after the avatar's name entry. On its first update (bit 0x400 of +0xd4 clear) a pane builds its draw entries from a
+# table of its resource (+0xe0): main+0xa490a0 returns the table at the offset in the resource's +0x20, or null when
+# that offset is 0, and main+0xa48e30 then reads the table's count at +4 without a check. Some players hit a resource
+# whose offset is 0 there (AMD and NVIDIA GPUs, Windows and Linux; not reproduced here). With the guard on:
+# - a null table leaves the setup through its own epilogue with +0xd4 unchanged (w8 holds it for the store at
+#   main+0xa31f78), so bit 0x400 stays clear and the next update (main+0xa31890) tries again; the second site reloads
+#   x8 for the original path;
+# - the pane's draw (main+0xa30ff0), which walks those entries, returns through its early exit (main+0xa31070, the one
+#   its +0x78 virtual takes) while bit 0x400 is clear; the second site there redoes the load it replaced.
+# A pane whose setup went through updates before it draws, so it draws as before; a pane without its table stays
+# hidden until the table is there instead of crashing (with the table forced null, dialog frames, the creator's tabs
+# and the minimap are missing but the game plays on).
+set meshguard XCX_MESH_GUARD 1
+site meshguard main a31e54 f941a268 b940d668 b40008e0
+site meshguard main a31e58 f90007e0 f941a268 f90007e0
+site meshguard main a3108c f941de68 b940d668 3657ff28
+site meshguard main a31090 f9000288 f941de68 f9000288
+
+# Dawn and dusk, Night darkness (runtime/dawn_dusk.c, the Game tab's rows under Day length). All four sets are off
+# until one of the two settings leaves Original; dawn_dusk.c fills their patch page slots before it switches them on.
+# - ddlut: the colour-table request main+0x977234 (table manager x0, slot w1, table w2, fade length s0) saves the
+#   table manager at page +0x920, so the colour tables can be crossfaded while a post-effect set blends. x9 is free
+#   here (the function's own first instruction is redone after it).
+set ddlut XCX_DD_TABLES_PATCH 0
+site ddlut main 977234 93407c28 @page:x9 f9049120 93407c28
+# - ddcurve: the post-effect field blend main+0x3fb374 copies its weight t (s0) to s8 at entry; this makes it
+#   t + (t^2 - t) * k with k (float) at page +0x940: squared into night (the exposure no longer rises ahead of the
+#   falling light), front-loaded into day. x9, s1 and s2 are free here (the call below clobbers them, and s1/s2 are
+#   loaded again after it).
+set ddcurve XCX_DD_CURVE_PATCH 0
+site ddcurve main 3fb390 1e204008 @page:x9 bd494121 1e200802 1e203842 1f010048
+# - ddlight: the map light update main+0x982b40 copies the time of day (a day fraction, render object +0x8e8) into the
+#   light and fog key blender at main+0x982b6c; this makes it time * a + b with a, b (floats) at page +0x950/+0x954
+#   (a stays 1; b is 0 for the real time and, inside the dawn window, the eased time's offset from it), so the dawn
+#   light starts slowly and speeds up. The two are loaded one at a time; b is 0 at both edges of the window, so a
+#   read that straddles a write is still right. No condition flags are touched; x9 and s1 are loaded again before
+#   they are next read.
+set ddlight XCX_DD_LIGHT_PATCH 0
+site ddlight main 982b6c bd48e820 bd48e820 @page:x9 bd495121 1e210800 bd495521 1e212800
+# - ddkeys: the light key blend main+0x988c80 saves the key time data it reads (x9, loaded from its object at entry)
+#   at page +0x968, so the key times (Smoothed & Extended) and the night light keys' intensity (Night darkness) can be
+#   rewritten in memory. x10 is loaded again before it is read.
+set ddkeys XCX_DD_KEYS_PATCH 0
+site ddkeys main 988c80 a9402c09 a9402c09 @page:x10 f904b549
