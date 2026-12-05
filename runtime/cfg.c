@@ -636,13 +636,12 @@ static int find_ini(void) {
         return 1;
     }
 #endif
-    char path[1024];
-    if (!plat_exe_path(path, sizeof path)) return 0;
-    char *cut = plat_last_sep(path);
-    if (!cut) cut = strrchr(path, '/');
-    if (!cut || cut + 10 >= path + sizeof path) return 0;
-    strcpy(cut + 1, "xcx.ini");
-    snprintf(ini_path, sizeof ini_path, "%s", path);
+    // Managed builds never write settings beside the private executable.
+    const char *state = getenv("KORRI_XENO_STATE");
+    if (!state || state[0] != '/' || strlen(state) > 240)
+        rt_fatal("Korri: missing managed state directory");
+    if (snprintf(ini_path, sizeof ini_path, "%s/xcx.ini", state) >= (int)sizeof ini_path)
+        rt_fatal("Korri: managed settings path is too long");
     return 1;
 }
 
