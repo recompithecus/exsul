@@ -724,7 +724,8 @@ static int component_ok(const char *c, size_t n) {
 
 // "name:/a/b" -> host path; 0 on success; *kind = the mount's kind (M_SAVE ...) when kind is given.
 static uint32_t host_path_kind(const char *path, char *out, size_t cap, int *kind) {
-    if (!path) return FS_R_INVALID_PATH;
+    // Bound guest strings before scanning them or touching transaction state.
+    if (!path || strnlen(path, 769) >= 769) return FS_R_INVALID_PATH;
     const char *colon = strchr(path, ':');
     if (!colon || colon[1] != '/') return FS_R_INVALID_PATH;
     size_t n = (size_t)(colon - path);
@@ -1133,11 +1134,14 @@ static uint32_t delete_file(const char *path) {
 
 static uint32_t rename_file(const char *from, const char *to) {
     char a[PATH_CAP], b[PATH_CAP];
-    uint32_t r = save_change_path(from, a, sizeof a);
+    // Validate both operands before save_change_path marks the journal dirty.
+    uint32_t r = host_path(from, a, sizeof a);
     if (!r) r = host_path(to, b, sizeof b);
     if (r) return r;
     size_t n = strcspn(from, ":");
     if (strcspn(to, ":") != n || strncmp(from, to, n)) return FS_R_INVALID_PATH;   // across mounts
+    r = save_change_path(from, a, sizeof a);
+    if (r) return r;
     if (exists(b)) return FS_R_ALREADY_EXISTS;
     return fs_result(plat_fs_rename(a, b, 0));
 }
