@@ -65,6 +65,7 @@ import ctypes.wintypes as wt   # the job-object structures below; importing it w
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -229,7 +230,10 @@ def flag_path(p):
 
 def cmd_arg(s):
     """s for a Ninja command line: Ninja-escaped, and quoted when it holds a space (a user or folder name), as clang and
-    lld split their Windows command line at unquoted spaces."""
+    lld split their Windows command line at unquoted spaces. Elsewhere Ninja runs the command with /bin/sh -c, which
+    expands $ and ` inside double quotes, so the argument is quoted for that shell (shlex.quote) instead."""
+    if not WIN:
+        return shlex.quote(s).replace('$', '$$')
     s = s.replace('$', '$$')
     return f'"{s}"' if ' ' in s else s
 
