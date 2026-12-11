@@ -258,30 +258,9 @@ static int copy_file(const char *src, const char *dst, int durable, uint64_t *by
     return ok ? 0 : -1;
 }
 
-// Whether files a and b hold the same bytes; 0 when either cannot be read.
-static int same_file(const char *a, const char *b) {
-    PlatFile *h[2] = {plat_fs_open(a, 0, NULL), plat_fs_open(b, 0, NULL)};
-    PlatFileId ia, ib;
-    int same = h[0] && h[1] && plat_file_id(h[0], &ia) && plat_file_id(h[1], &ib) && ia.size == ib.size;
-    uint8_t *buf = same ? malloc(2 * (size_t)COPY_CHUNK) : NULL;
-    if (same) need(buf != NULL, "compare buffer");
-    for (uint64_t at = 0; same;) {
-        int64_t ga = plat_file_pread(h[0], buf, COPY_CHUNK, at), gb = plat_file_pread(h[1], buf + COPY_CHUNK, COPY_CHUNK, at);
-        if (ga < 0 || ga != gb || memcmp(buf, buf + COPY_CHUNK, (size_t)ga)) same = 0;
-        else if (!ga) break;
-        at += (uint64_t)ga;
-    }
-    free(buf);
-    for (int i = 0; i < 2; i++)
-        if (h[i]) plat_file_close(h[i]);
-    return same;
-}
-
-// Copy the tree src to dst, which must not exist; links are skipped. durable: every file is flushed, and every
-// directory as far as the file system allows. base (or NULL): the committed save; a file whose bytes equal base's file
-// at the same path becomes a hard link to it instead of a copy (*nlinked), as committed files are never written in
-// place (the game writes the working copy). A save commit then writes the 3-4 files of the slot the game saved instead
-// of all 82 (300-380 ms of flushes on the game thread). 0 on success.
+// Korri snapshots reject hardlinked regular files. Use the upstream copy fallback
+// for every committed/backup file too, so ordinary saves remain admissible on the
+// next launch. This costs additional disk writes; transaction ordering is unchanged.
 static int copy_tree(const char *src, const char *dst, const char *base, int durable, int *nfiles, int *nlinked,
                      uint64_t *bytes) {
     if (plat_fs_mkdir(dst)) return -1;
@@ -295,8 +274,7 @@ static int copy_tree(const char *src, const char *dst, const char *base, int dur
         if (b && !exists(b)) free(b), b = NULL;
         if (l.e[i].kind == PLAT_FS_DIR) bad = copy_tree(s, d, b, durable, nfiles, nlinked, bytes);
         else {
-            if (b && same_file(s, b) && !plat_fs_link(b, d)) bad = 0, ++*nlinked;
-            else bad = copy_file(s, d, durable, bytes);
+            bad = copy_file(s, d, durable, bytes);
             *nfiles += !bad;
             if (!bad && durable && crashed()) bad = -1;
         }
@@ -358,7 +336,7 @@ static int same_id(const char *a, const char *b) {
     return same;
 }
 
-// Put the file src at dst, replacing what is there, and keep src: a hard link (a copy where the drive has none) at
+// Put the file src at dst, replacing what is there, and keep src: an independent copy at
 // dst.xcx-new, renamed over dst; retried for up to 2 s while dst is in use. 0 on success.
 static int replace_file(const char *src, const char *dst) {
     if (same_id(src, dst)) return 0;   // a link to the committed file: unchanged, and already in place
@@ -369,7 +347,7 @@ static int replace_file(const char *src, const char *dst) {
     strcat(tmp, ".xcx-new");
     uint64_t bytes = 0;
     int e = PLAT_FS_OK;
-    if (remove_tree(tmp) || (plat_fs_link(src, tmp) && copy_file(src, tmp, 1, &bytes))) e = PLAT_FS_ERROR;
+    if (remove_tree(tmp) || copy_file(src, tmp, 1, &bytes)) e = PLAT_FS_ERROR;
     if (!e && plat_fs_kind(dst) == PLAT_FS_DIR && remove_tree(dst)) e = PLAT_FS_ERROR;
     for (int i = 0; !e && i < 40; i++) {
         e = plat_fs_replace(tmp, dst);
@@ -1777,7 +1755,7 @@ static void probe_save_tx(const uint64_t *uid) {
     // a Commit writes the changed file and links the unchanged one to the committed save it replaces
     int kept = committed;
     CHECK(tx_write(a, ++gen) && tx_commit() == 0 && tx_read_committed("tx_a.sav") == gen &&
-          tx_read_committed("tx_b.sav") == kept && tx_links_committed("tx_b.sav") >= 2 &&
+          tx_read_committed("tx_b.sav") == kept && tx_links_committed("tx_b.sav") == 1 &&
           tx_links_committed("tx_a.sav") == 1, "Commit of one changed file: tx_a %d links, tx_b %d links",
           tx_links_committed("tx_a.sav"), tx_links_committed("tx_b.sav"));
     committed = gen;
