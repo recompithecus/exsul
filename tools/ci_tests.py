@@ -49,6 +49,7 @@ TESTS = [
     (['tests/cheats_clash_test.py', '-v'], BOTH, [], "tools/cheats.py's pairs of cheats that cannot act together"),
     (['tests/cheats_groups_test.py', '-v'], BOTH, [], "the Cheats tab's group rows against the built-in cheat list"),
     (['tests/cheats_pace_test.py', '-v'], BOTH, [], "tools/cheats.py's frame-rate step for caves that add a constant each run"),
+    (['tests/build_game_quoting_test.py', '-v'], LINUX, [], "tools/build_game.py's arguments through Ninja and /bin/sh"),
     # By module name: tests/release has no __init__.py, so unittest discover refuses it as a start directory.
     (['-m', 'unittest', '-v', 'tests.release.test_mod_packaging'], BOTH, [],
      'the mod packaging of the release and the installer steps that use it'),
