@@ -132,6 +132,54 @@ def write_identity(exe: Path) -> None:
     print(f"translator identity {ident[:16]} -> {exe.with_suffix('.id')}")
 
 
+# Measured SHA-512 of the actual official 10.0.14 NuGet archives, before private loader patching.
+NATIVE_AOT_SHA512 = {'microsoft.dotnet.ilcompiler': 'obn/HAYT8K4e5aBYP25r2hlbFTdS58QMsUcwFEnxDIwmRJSeFao0aFGdmVbtrU1QIzSshSBXmqB+4625w7c28A==', 'runtime.linux-x64.microsoft.dotnet.ilcompiler': 'm/ieK6s5RbG2CPljI+m6HdDkFg72H/ZSlanRER4btNulnlUvhF+/KJuVZOLM/K5IySJ+RiG6aR8In0uiOoWqig==', 'microsoft.netcore.app.runtime.linux-x64': 'IfDwQKE3gcK9u7iU7C/bOaqLNfoRf6zvXzGLHsJAbsC7Shwn5ztRCRWjD1mKRk5XUrPO9VWSC1+q8oimXRDlsg=='}
+
+
+def nix_aot_restore(cmd, env):
+    """Patch only this build's freshly restored NativeAOT tools, never the user's cache."""
+    loader = env.get("KORRI_NIX_LOADER")
+    if not loader:
+        return
+    libraries = env["KORRI_NIX_LIBRARIES"]
+    cache = (BUILD / "nuget").resolve()
+    env["NUGET_PACKAGES"] = str(cache)
+    props = [p for p in cmd if p.startswith("-p:")]
+    subprocess.run([cmd[0], "restore", cmd[2], "-r", "linux-x64", "--disable-parallel",
+                    "-p:Configuration=Release", *props], env=env, check=True)
+    import base64
+    for name, expected in NATIVE_AOT_SHA512.items():
+        archive = cache / name / "10.0.14" / f"{name}.10.0.14.nupkg"
+        with archive.open("rb") as stream:
+            actual = base64.b64encode(hashlib.file_digest(stream, "sha512").digest()).decode()
+        if actual != expected:
+            raise ValueError(f"NativeAOT compiler/runtime package identity mismatch: {name}")
+    patched = 0
+    for binary in cache.glob("runtime.linux-x64.microsoft.dotnet.ilcompiler/*/tools/*"):
+        if not binary.is_file() or binary.suffix == ".dbg":
+            continue
+        if not binary.resolve().is_relative_to(cache):
+            raise ValueError("NativeAOT tool escaped its private cache")
+        with binary.open("rb") as stream:
+            header = stream.read(20)
+        if header[:4] != b"\x7fELF" or int.from_bytes(header[16:18], "little") not in (2, 3):
+            continue
+        # Break any restore-time alias before modifying an executable or library.
+        temporary = binary.with_name(binary.name + ".korri-copy")
+        shutil.copy2(binary, temporary)
+        os.replace(temporary, binary)
+        interp = subprocess.run(["patchelf", "--print-interpreter", str(binary)], capture_output=True, text=True)
+        if interp.returncode == 0:
+            subprocess.run(["patchelf", "--set-interpreter", loader, str(binary)], check=True)
+        rpath = subprocess.run(["patchelf", "--print-rpath", str(binary)], capture_output=True, text=True, check=True)
+        path = ":".join(p for p in (libraries, rpath.stdout.strip()) if p)
+        subprocess.run(["patchelf", "--set-rpath", path, str(binary)], check=True)
+        patched += binary.name == "ilc"
+    if not patched:
+        raise ValueError("Linux NativeAOT compiler was not restored into the private cache")
+    cmd.append("--no-restore")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--id-only", action="store_true", help="write xcx_xlate.id for the exe already built")
@@ -174,6 +222,7 @@ def main() -> None:
         cmd += ["-p:CppCompilerAndLinker=clang", "-p:LinkerFlavor=lld"]
     if a.sysroot:
         cmd.append(f"-p:SysRoot={a.sysroot.resolve()}")
+    nix_aot_restore(cmd, env)
     if subprocess.run(cmd, env=env).returncode != 0:
         sys.exit("dotnet publish failed")
     exe = BUILD / EXE
